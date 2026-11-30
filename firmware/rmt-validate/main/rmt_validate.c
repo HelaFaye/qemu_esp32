@@ -10,6 +10,7 @@
 #include "esp_event.h"
 #include "esp_idf_version.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
@@ -19,12 +20,11 @@
 #define PIN_RMT_TX     GPIO_NUM_2
 #define PIN_RMT_RX     GPIO_NUM_4
 #define PIN_ISR_MARK   GPIO_NUM_5
-#define PIN_TASK_MARK  GPIO_NUM_8
-#define PIN_TEST_MARK  GPIO_NUM_9
-#define PIN_TX1        GPIO_NUM_10
-#define PIN_RX1        GPIO_NUM_11
-#define PIN_ERROR      GPIO_NUM_12
-#define PIN_SPARE      GPIO_NUM_13
+#define PIN_TASK_MARK  GPIO_NUM_6
+#define PIN_TEST_MARK  GPIO_NUM_7
+#define PIN_TX1        GPIO_NUM_8
+#define PIN_RX1        GPIO_NUM_9
+#define PIN_ERROR      GPIO_NUM_10
 
 #define RMT_RESOLUTION_HZ 1000000U
 #define RX_DONE_BIT       BIT0
@@ -37,7 +37,7 @@ static rmt_symbol_word_t rx_symbols[RX_SYMBOL_CAP];
 static volatile size_t rx_symbol_count;
 
 static const gpio_num_t marker_pins[] = {
-    PIN_SYNC, PIN_ISR_MARK, PIN_TASK_MARK, PIN_TEST_MARK, PIN_ERROR, PIN_SPARE
+    PIN_SYNC, PIN_ISR_MARK, PIN_TASK_MARK, PIN_TEST_MARK, PIN_ERROR
 };
 
 static void markers_init(void)
@@ -45,7 +45,7 @@ static void markers_init(void)
     gpio_config_t cfg = {
         .pin_bit_mask = (1ULL << PIN_SYNC) | (1ULL << PIN_ISR_MARK) |
                         (1ULL << PIN_TASK_MARK) | (1ULL << PIN_TEST_MARK) |
-                        (1ULL << PIN_ERROR) | (1ULL << PIN_SPARE),
+                        (1ULL << PIN_ERROR),
         .mode = GPIO_MODE_OUTPUT,
         .pull_up_en = GPIO_PULLUP_DISABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
