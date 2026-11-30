@@ -48,7 +48,8 @@ captures. See [the named hardware test suite](../docs/hardware-test-firmware-sui
 |---|---|---|
 | RMT-001 | [rmt-validate](rmt-validate/) | RMT TX/RX loopback and receive-duration boundaries |
 | GPIO-001 | [gpio-validate](gpio-validate/) | GPIO pulse timing and input interrupt loopback |
-| USB-001 | [usb-bridge-validate](usb-bridge-validate/) | USB Serial/JTAG command/response transport |\n| SDR-001 | [sdr-capture](sdr-capture/) | Pinned upstream ESP-SDR receive capture firmware |
+| USB-001 | [usb-bridge-validate](usb-bridge-validate/) | USB Serial/JTAG command/response transport |
+| SDR-001 | [sdr-capture](sdr-capture/) | Pinned upstream ESP-SDR receive capture firmware |
 
-The SDR/RFU/GBA/mGBA applications are named in the suite plan but intentionally gated
-on the radio module, verified GBA connector pinout, and safe electrical fixture.
+The later RFU transmit/replay and GBA/mGBA stages remain gated on measured RF captures,
+a validated transmit-capable path, verified connector pinout, and a safe electrical fixture.
