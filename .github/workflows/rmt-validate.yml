@@ -1,0 +1,39 @@
+name: RMT validation firmware
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "firmware/rmt-validate/**"
+      - "docs/rmt-001-hardware-characterization.md"
+      - ".github/workflows/rmt-validate.yml"
+  pull_request:
+    paths:
+      - "firmware/rmt-validate/**"
+      - "docs/rmt-001-hardware-characterization.md"
+      - ".github/workflows/rmt-validate.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ESP32-S3 characterization firmware
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          cd firmware/rmt-validate
+          idf.py set-target esp32s3
+          idf.py build
+      - name: Upload firmware artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rmt-validate-esp32s3
+          path: |
+            firmware/rmt-validate/build/*.bin
+            firmware/rmt-validate/build/*.elf
+            firmware/rmt-validate/build/flash_args
+          if-no-files-found: warn
