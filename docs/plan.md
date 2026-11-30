@@ -116,6 +116,9 @@ receiver sees it.
 
 ## 4. GPIO waveforms and the logic analyzer
 
+RMT hardware characterization is tracked separately in [RMT-001](rmt-001-hardware-characterization.md): a standalone ESP-IDF 5.5.6 test app for the ESP32-S3 SuperMini, with 24 MHz logic-analyzer captures and GPIO2-to-GPIO4 TX/RX loopback. The first firmware increment covers RX timing boundaries; it does not imply that QEMU's RMT receive path or pin waveforms are implemented.
+
+
 Every feature that drives a pin should put the chip's waveform on it, edge for edge, and
 a real logic analyzer is the reference. The built-in analyzer (patch 0029, [`la/`](../la/README.md))
 records pads in virtual time; PulseView opens its captures.
