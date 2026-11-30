@@ -21,13 +21,13 @@ This first-pass assignment uses the SuperMini's header GPIOs and avoids the boar
 | D0 | 1 | Test start / synchronization marker |
 | D1 | 2 | RMT TX0 output; jumper to GPIO4 |
 | D2 | 4 | RMT RX0 input; loopback observation |
-| D3 | 5 | GPIO ISR entry/exit marker |
-| D4 | 8 | Deferred-task marker |
-| D5 | 9 | Test-case marker |
-| D6 | 10 | RMT TX1 output; optional second loopback |
-| D7 | 11 | RMT RX1 input; optional second loopback |
-| D8 | 12 | Error / timeout marker |
-| D9 | 13 | Reserved marker / spare |
+| D3 | 5 | GPIO ISR marker |
+| D4 | 6 | Deferred-task marker |
+| D5 | 7 | Test-case marker |
+| D6 | 8 | Secondary RMT TX output (reserved) |
+| D7 | 9 | Secondary RMT RX input (reserved) |
+| D8 | 10 | Error / timeout marker |
+| D9 | — | Spare analyzer input; leave disconnected |
 
 GPIO numbers above are firmware GPIO numbers, not analyzer channel numbers. The RMT-001 firmware must print the selected map at boot. If a particular SuperMini revision does not expose one of these pins, change the single board pin-map header and preserve the analyzer channel roles.
 
