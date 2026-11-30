@@ -46,10 +46,16 @@ captures. See [the named hardware test suite](../docs/hardware-test-firmware-sui
 
 | Test ID | Application | Purpose |
 |---|---|---|
+| MGBA-USB-001 | planned `mgba-gblink-usb` host harness | mGBA multiboot tester over the GB-Link USB interface |
+| MGBA-SERIAL-001 | planned `mgba-usb-serialjtag` host harness | Same mGBA multiboot tester over the separate USB Serial/JTAG interface |
 | RMT-001 | [rmt-validate](rmt-validate/) | RMT TX/RX loopback and receive-duration boundaries |
 | GPIO-001 | [gpio-validate](gpio-validate/) | GPIO pulse timing and input interrupt loopback |
 | USB-001 | [usb-bridge-validate](usb-bridge-validate/) | USB Serial/JTAG command/response transport |
 | SDR-001 | [sdr-capture](sdr-capture/) | Pinned upstream ESP-SDR receive capture firmware |
 
-The later RFU transmit/replay and GBA/mGBA stages remain gated on measured RF captures,
-a validated transmit-capable path, verified connector pinout, and a safe electrical fixture.
+The two mGBA USB tests are intentionally scheduled before RFU/GBA hardware work: the
+existing GBAGate `rom/tester.c` builds `tester.mb` (`make -C rom mb`) and exposes a
+machine-readable EWRAM result for mGBA. The GB-Link USB and USB Serial/JTAG host adapters
+must remain separate; a TCP broker pass is not USB evidence. The later RFU transmit/replay
+and real-GBA stages remain gated on measured RF captures, a validated transmit-capable
+path, verified connector pinout, and a safe electrical fixture.
