@@ -201,8 +201,8 @@ void app_main(void)
            "\"chip_model\":%d,\"chip_revision\":%d,\"cores\":%d,"
            "\"rmt_resolution_hz\":%u,"
            "\"pins\":{\"sync\":1,\"tx0\":2,\"rx0\":4,\"isr\":5,"
-           "\"task\":8,\"test\":9,\"tx1\":10,\"rx1\":11,"
-           "\"error\":12,\"spare\":13}}\n",
+           "\"task\":6,\"test\":7,\"tx1\":8,\"rx1\":9,"
+           "\"error\":10}}\n",
            esp_get_idf_version(), (int)chip.model, chip.revision,
            chip.cores, RMT_RESOLUTION_HZ);
 
