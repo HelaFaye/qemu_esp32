@@ -8,6 +8,16 @@ on:
   workflow_dispatch:
 
 jobs:
+  mgba-gblink-usb-protocol:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: GB-Link vendor USB protocol unit tests
+        run: python3 -m unittest discover -s firmware/mgba-gblink-usb -p 'test_*.py' -v
+
   qemu:
     runs-on: ubuntu-24.04
     steps:
