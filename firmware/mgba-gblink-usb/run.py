@@ -37,37 +37,38 @@ def main():
               "error": f"USB device {args.vid:04X}:{args.pid:04X} not found"})
         return 2
 
-    serial = None
-    try:
-        if dev.iSerialNumber:
-            serial = usb.util.get_string(dev, dev.iSerialNumber)
-    except (usb.core.USBError, ValueError):
-        pass
-    if args.serial and serial != args.serial:
-        emit({"test": "MGBA-USB-001", "result": "ERROR",
-              "error": "found device serial does not match --serial",
-              "observed_serial": serial})
-        return 2
-
     claimed = False
     detached = False
+    serial = None
     try:
-        dev.set_configuration()
-        cfg = dev.get_active_configuration()
-        interface = cfg[(IF_VENDOR, 0)]
-        endpoints = validate_vendor_endpoints(interface)
+        try:
+            if dev.iSerialNumber:
+                serial = usb.util.get_string(dev, dev.iSerialNumber)
+        except (usb.core.USBError, ValueError):
+            pass
+        if args.serial and serial != args.serial:
+            raise RuntimeError(
+                f"device serial {serial!r} does not match requested {args.serial!r}"
+            )
+
+        # Detach before configuration/claim: a bound host driver can otherwise
+        # make set_configuration or claim_interface fail with BUSY.
         try:
             if dev.is_kernel_driver_active(IF_VENDOR):
                 dev.detach_kernel_driver(IF_VENDOR)
                 detached = True
         except (NotImplementedError, AttributeError):
             pass
+
+        dev.set_configuration()
+        cfg = dev.get_active_configuration()
+        interface = cfg[(IF_VENDOR, 0)]
+        endpoints = validate_vendor_endpoints(interface)
         usb.util.claim_interface(dev, IF_VENDOR)
         claimed = True
 
-        # GetFirmwareInfo is a read-only device command. It is sent on the
-        # command OUT endpoint; its response is returned on the data IN endpoint.
-        # Do not start a link mode here: this probe must be safe on an idle board.
+        # GetFirmwareInfo is read-only. Do not start a link mode or modify
+        # persistent settings in this initial vendor-interface bring-up test.
         command = bytes((CMD_GET_FIRMWARE_INFO,))
         tx_count = endpoints[EP_COMMAND_OUT].write(command, timeout=args.timeout_ms)
         if tx_count != len(command):
