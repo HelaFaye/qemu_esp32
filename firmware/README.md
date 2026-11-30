@@ -37,3 +37,18 @@ export QEMU_XTENSA=~/esp-qemu/build/qemu-system-xtensa
 firmware/meshcore-bare/build.sh /tmp/mcb                  # PlatformIO, esptool
 firmware/meshcore-bare/two_nodes.py /tmp/mcb/emulator/flash.bin /tmp/mcb/run
 ```
+
+## Standalone hardware validation firmware
+
+These applications are separate from the QEMU guest-firmware cases above. They run on
+physical ESP32-S3 hardware and produce JSONL logs for comparison with logic-analyzer
+captures. See [the named hardware test suite](../docs/hardware-test-firmware-suite.md).
+
+| Test ID | Application | Purpose |
+|---|---|---|
+| RMT-001 | [rmt-validate](rmt-validate/) | RMT TX/RX loopback and receive-duration boundaries |
+| GPIO-001 | [gpio-validate](gpio-validate/) | GPIO pulse timing and input interrupt loopback |
+| USB-001 | [usb-bridge-validate](usb-bridge-validate/) | USB Serial/JTAG command/response transport |
+
+The SDR/RFU/GBA/mGBA applications are named in the suite plan but intentionally gated
+on the radio module, verified GBA connector pinout, and safe electrical fixture.
