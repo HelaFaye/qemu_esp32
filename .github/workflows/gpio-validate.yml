@@ -1,0 +1,37 @@
+name: GPIO-001 validation firmware
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "firmware/gpio-validate/**"
+      - ".github/workflows/gpio-validate.yml"
+  pull_request:
+    paths:
+      - "firmware/gpio-validate/**"
+      - ".github/workflows/gpio-validate.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build ESP32-S3 GPIO validation firmware
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          cd firmware/gpio-validate
+          idf.py set-target esp32s3
+          idf.py build
+      - name: Upload firmware artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpio-validate-esp32s3
+          path: |
+            firmware/gpio-validate/build/*.bin
+            firmware/gpio-validate/build/*.elf
+            firmware/gpio-validate/build/flash_args
+          if-no-files-found: warn
