@@ -17,7 +17,7 @@ The application prints JSON Lines to USB Serial/JTAG. Preserve the complete seri
 
 ## Wiring
 
-- Analyzer D0..D8: GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8, GPIO9, GPIO10 respectively.
+- Analyzer D0..D8: GPIO1, GPIO2, GPIO4, GPIO5, GPIO6, GPIO7, GPIO8, GPIO9, GPIO10 respectively; D9 is disconnected.
 - Jumper GPIO2 (RMT TX0) to GPIO4 (RMT RX0).
 - Connect analyzer ground to board ground.
 - Do not connect analyzer channel inputs to the 5 V rail. Confirm the analyzer inputs are 3.3 V compatible.
