@@ -9,7 +9,7 @@ Every hardware run must preserve its serial log and matching logic-analyzer capt
 | Test ID | Firmware name | Directory | Purpose | Evidence |
 |---|---|---|---|---|
 | RMT-001 | `rmt-validate` | [firmware/rmt-validate](../firmware/rmt-validate/) | RMT TX/RX loopback; 59/60/61 us, 147/148/149 us and 200 us receive-duration cases | ESP-IDF 5.5.6 CI build passed; physical measurements pending |
-| GPIO-001 | `gpio-validate` | [firmware/gpio-validate](../firmware/gpio-validate/) | GPIO2-to-GPIO4 loopback; 1 us, 10 us, 100 us and 1 ms pulses; interrupt edge counting | CI build pending; physical measurements pending |
+| GPIO-001 | `gpio-validate` | [firmware/gpio-validate](../firmware/gpio-validate/) | GPIO2-to-GPIO4 loopback; 1 us, 10 us, 100 us and 1 ms pulses; interrupt edge counting | ESP-IDF 5.5.6 CI build passed; physical measurements pending |
 | USB-001 | `usb-bridge-validate` | [firmware/usb-bridge-validate](../firmware/usb-bridge-validate/) | USB Serial/JTAG command/response transport, sequence preservation and malformed-command handling | ESP-IDF 5.5.6 CI build passed; physical host test pending |
 | SDR-001 | `sdr-capture` | [firmware/sdr-capture](../firmware/sdr-capture/) | ESP32-S3 receive-only SDR tuning and I/Q snapshot capture using pinned upstream ESP-SDR | Upstream source pinned; build/flash and RF captures pending |
 
