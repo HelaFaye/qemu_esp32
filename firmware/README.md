@@ -46,7 +46,7 @@ captures. See [the named hardware test suite](../docs/hardware-test-firmware-sui
 
 | Test ID | Application | Purpose |
 |---|---|---|
-| MGBA-USB-001 | planned `mgba-gblink-usb` host harness | mGBA multiboot tester over the GB-Link USB interface |
+| MGBA-USB-001 | [mgba-gblink-usb](mgba-gblink-usb/) | GB-Link vendor bulk USB probe; mGBA multiboot link session is the next stage |
 | MGBA-SERIAL-001 | planned `mgba-usb-serialjtag` host harness | Same mGBA multiboot tester over the separate USB Serial/JTAG interface |
 | RMT-001 | [rmt-validate](rmt-validate/) | RMT TX/RX loopback and receive-duration boundaries |
 | GPIO-001 | [gpio-validate](gpio-validate/) | GPIO pulse timing and input interrupt loopback |
