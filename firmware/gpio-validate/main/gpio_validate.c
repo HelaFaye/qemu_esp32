@@ -1,16 +1,18 @@
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "driver/gpio.h"
+#include "esp_attr.h"
 #include "esp_chip_info.h"
 #include "esp_err.h"
 #include "esp_idf_version.h"
+#include "esp_intr_alloc.h"
 #include "esp_rom_sys.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-
 #define PIN_SYNC       GPIO_NUM_1
 #define PIN_GPIO_TX    GPIO_NUM_2
 #define PIN_GPIO_RX    GPIO_NUM_4
