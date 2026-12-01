@@ -34,7 +34,7 @@ new file mode 100644
 index 0000000..4db0910
 --- /dev/null
 +++ b/hw/misc/esp32s3_ledc.c
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,477 @@
 +/*
 + * ESP32-S3 LEDC low-speed PWM peripheral
 + *
@@ -92,7 +92,8 @@ index 0000000..4db0910
 +#define TIMER_RESOLUTION_MASK  0xf
 +
 +#define LEDC_APB_CLOCK_HZ      80000000ULL
-+#define LEDC_REF_TICK_HZ       1000000ULL
++#define LEDC_XTAL_CLOCK_HZ     40000000ULL
++#define LEDC_APB_CLK_SEL_MASK  0x3
 +#define LEDC_DIV_FRACTION      256ULL
 +#define NS_PER_SECOND          1000000000ULL
 +
@@ -121,10 +122,16 @@ index 0000000..4db0910
 +    uint32_t global_conf;
 +};
 +
-+static uint64_t ledc_clock_hz(ESP32S3LEDCState *s, unsigned timer)
++static uint64_t ledc_clock_hz(ESP32S3LEDCState *s)
 +{
-+    return (s->timer_conf_active[timer] & TIMER_TICK_SELECT) ?
-+           LEDC_REF_TICK_HZ : LEDC_APB_CLOCK_HZ;
++    switch (s->global_conf & LEDC_APB_CLK_SEL_MASK) {
++    case 1: /* LEDC_SLOW_CLK_APB */
++        return LEDC_APB_CLOCK_HZ;
++    case 3: /* LEDC_SLOW_CLK_XTAL */
++        return LEDC_XTAL_CLOCK_HZ;
++    default: /* Unconfigured clock source (or unsupported RC_FAST selection). */
++        return 0;
++    }
 +}
 +
 +static uint32_t ledc_divider(ESP32S3LEDCState *s, unsigned timer)
@@ -142,13 +149,13 @@ index 0000000..4db0910
 +{
 +    uint32_t divider = ledc_divider(s, timer);
 +    uint32_t resolution = ledc_resolution(s, timer);
-+    uint64_t source = ledc_clock_hz(s, timer);
++    uint64_t source = ledc_clock_hz(s);
 +    uint64_t period;
 +    uint64_t denominator;
 +    __uint128_t numerator;
 +    __uint128_t whole;
 +
-+    if (!divider || !resolution ||
++    if (!divider || !resolution || !source ||
 +        (s->timer_conf_active[timer] & TIMER_RESET)) {
 +        if (fraction) {
 +            *fraction = 0;
@@ -178,7 +185,7 @@ index 0000000..4db0910
 +                                  uint32_t ticks, uint64_t fraction)
 +{
 +    uint64_t divider = ledc_divider(s, timer);
-+    uint64_t source = ledc_clock_hz(s, timer);
++    uint64_t source = ledc_clock_hz(s);
 +    uint64_t denominator = divider * NS_PER_SECOND;
 +    uint64_t rate = source * LEDC_DIV_FRACTION;
 +    __uint128_t required;
@@ -228,7 +235,7 @@ index 0000000..4db0910
 +        ledc_set_output(s, channel, !!(ch->conf0_active & CH_IDLE_LEVEL));
 +        return;
 +    }
-+    if (!ledc_divider(s, timer) || resolution == 0 ||
++    if (!ledc_divider(s, timer) || !ledc_clock_hz(s) || resolution == 0 ||
 +        (s->timer_conf_active[timer] & TIMER_RESET)) {
 +        ledc_set_output(s, channel, !!(ch->conf0_active & CH_IDLE_LEVEL));
 +        return;
@@ -337,8 +344,11 @@ index 0000000..4db0910
 +        }
 +    }
 +
-+    if (addr == 0x190) {
++    if (addr == 0x0d0) {
 +        return s->global_conf;
++    }
++    if (addr == 0x0fc) {
++        return 0x19040200;
 +    }
 +    return 0;
 +}
@@ -416,8 +426,17 @@ index 0000000..4db0910
 +        return;
 +    }
 +
-+    if (addr == 0x190) {
-+        s->global_conf = value;
++    if (addr == 0x0d0) {
++        uint32_t new_conf = value & (BIT(31) | LEDC_APB_CLK_SEL_MASK);
++        for (unsigned timer = 0; timer < LEDC_TIMER_COUNT; timer++) {
++            s->timer_counter_base[timer] =
++                ledc_timer_count(s, timer, now, NULL);
++            s->timer_epoch_ns[timer] = now;
++        }
++        s->global_conf = new_conf;
++        for (unsigned timer = 0; timer < LEDC_TIMER_COUNT; timer++) {
++            ledc_update_timer_channels(s, timer);
++        }
 +    }
 +}
 +
@@ -585,7 +604,7 @@ new file mode 100644
 index 0000000..cc013250
 --- /dev/null
 +++ b/tests/qtest/esp32s3-ledc-test.c
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,134 @@
 +/*
 + * QTest for ESP32-S3 low-speed LEDC PWM outputs.
 + *
@@ -617,6 +636,7 @@ index 0000000..cc013250
 +{
 +    /* 80 MHz APB / (800 / 256) / 1024 = 25 kHz. */
 +    uint32_t conf = (800u << 4) | 10u;
++    qtest_writel(qts, LEDC_BASE + 0x0d0, 1); /* LEDC_SLOW_CLK_APB */
 +    qtest_writel(qts, TIMER_CONF(timer), conf | BIT(25) | BIT(23));
 +    qtest_writel(qts, TIMER_CONF(timer), conf | BIT(25));
 +}
@@ -698,6 +718,7 @@ index 0000000..cc013250
 +    g_assert_true(pin_level(qts, 4));
 +
 +    /* Pause freezes the current counter phase and output level. */
++    qtest_writel(qts, LEDC_BASE + 0x0d0, 1); /* LEDC_SLOW_CLK_APB */
 +    qtest_writel(qts, TIMER_CONF(0), ((800u << 4) | 10u) | BIT(22) | BIT(25));
 +    g_assert_true(pin_level(qts, 4));
 +    qtest_clock_step(qts, 10000);
