@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HelaFaye <1487129+HelaFaye@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 18:00:00 -0800
+Subject: [PATCH] i2spi-chain: model fan-hub READY input and selector status
+
+The fan-hub selector is locally powered and does not gate a remote sensor rail.
+Model its per-node READY input as a named GPIO line, sample the live level in
+the identity response, and exercise transitions and sensor-power command
+isolation in qtests.
+
+---
+ hw/misc/i2spi_chain.c             | 31 +++++++++++++++++++++++------
+ tests/qtest/esp32s3-i2spi-test.c | 38 ++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 62 insertions(+), 7 deletions(-)
+
+diff --git a/hw/misc/i2spi_chain.c b/hw/misc/i2spi_chain.c
+index 5068b37..1111111 100644
+--- a/hw/misc/i2spi_chain.c
++++ b/hw/misc/i2spi_chain.c
+@@ -14,6 +14,8 @@
+  * links:   target=device pairs, target = (node << 4) | channel, device = an SSI part's
+  *          id; its "ssi-gpio-cs" follows the channel.
+  * version: the protocol version the nodes report (default 3).
++ * fan-hubs: slash-separated ids for locally powered fan hubs. These selectors do not
++ *           implement sensor-power commands; status bits 4/5 report a live READY input.
+  * misflash: "position=id": the node at a position answers IDENTIFY for that position
+  *          but reports another id, as a node flashed with the wrong image does.
+  *
+@@ -56,6 +58,8 @@
+ #define ST_STROBE       0x02
+ #define ST_POWERED      0x04
+ #define ST_HELD         0x08
++#define ST_SPI_READY    0x10
++#define ST_READY_SUPPORTED 0x20
+ 
+ typedef struct Node {
+     bool present;
+@@ -66,6 +70,8 @@
+     bool powered;
+     bool held;
+     bool soft_cs_low;
++    bool fan_hub;            /* Locally powered S3 target, not a sensor-power-gated node */
++    bool spi_ready;          /* Live level on the fan-hub selector's READY input */
+ } Node;
+ 
+ typedef struct Link {
+@@ -81,6 +87,7 @@
+ 
+     char *nodes_str;
+     char *links_str;
++    char *fan_hubs_str;
+     char *misflash_str;
+     uint8_t version;
+ 
+@@ -105,7 +112,8 @@
+ {
+     Node *n = &s->node[l->target >> 4];
+     int ch = l->target & 0x0f;
+-    if (!n->present || !n->powered || n->held || n->armed != ch) {
++    if (!n->present || (!n->fan_hub && (!n->powered || n->held)) ||
++        n->armed != ch) {
+         return false;
+     }
+     return n->strobe_mode ? !s->strobe : n->soft_cs_low;
+@@ -192,7 +200,9 @@
+             n->soft_cs_low = false;
+             break;
+         case OP_POWER_ALL:
+-            set_power(s, n, id, value == 1);
++            if (!n->fan_hub) {
++                set_power(s, n, id, value == 1);
++            }
+             break;
+         case OP_RESET_ALL:
+             node_reset(n);
+@@ -208,12 +218,12 @@
+             }
+             break;
+         case OP_SET_SENSOR_POWER:
+-            if (mine) {
++            if (mine && !n->fan_hub) {
+                 set_power(s, n, id, value == 1);
+             }
+             break;
+         case OP_SET_SENSOR_RESET:
+-            if (mine) {
++            if (mine && !n->fan_hub) {
+                 bool was = n->powered && !n->held;
+                 n->held = value == 1;
+                 n->powered = !n->held;
+@@ -305,7 +315,9 @@
+         return n->reported_id;
+     default:
+         return (n->armed >= 0 ? ST_ARMED : 0) | (n->strobe_mode ? ST_STROBE : 0) |
+-               (n->powered && !n->held ? ST_POWERED : 0) | (n->held ? ST_HELD : 0);
++               (n->fan_hub ? 0 : (n->powered && !n->held ? ST_POWERED : 0)) |
++               (n->fan_hub ? 0 : (n->held ? ST_HELD : 0)) |
++               (n->fan_hub ? ST_READY_SUPPORTED | (n->spi_ready ? ST_SPI_READY : 0) : 0);
+     }
+ }
+ 
+@@ -316,6 +328,15 @@
+     update(s);
+ }
+ 
++/* One input per I2SPI node id; the S3 drives its local READY trace. */
++static void ready_in(void *opaque, int n, int level)
++{
++    I2SPIChainState *s = I2SPI_CHAIN(opaque);
++    if (n > 0 && n < MAX_NODES) {
++        s->node[n].spi_ready = level != 0;
++    }
++}
++
+ static void chain_reset(DeviceState *dev)
+ {
+     I2SPIChainState *s = I2SPI_CHAIN(dev);
+@@ -375,6 +396,18 @@
+             s->node[id].channels = ch;
+         }
+     }
++    if (s->fan_hubs_str && *s->fan_hubs_str) {
++        g_auto(GStrv) parts = g_strsplit(s->fan_hubs_str, "/", -1);
++        for (int i = 0; parts[i]; i++) {
++            unsigned long id;
++            if (qemu_strtoul(parts[i], NULL, 0, &id) < 0 ||
++                id < 1 || id >= MAX_NODES || !s->node[id].present) {
++                error_setg(errp, "i2spi-chain: fan-hubs: present node ids 1..15");
++                return;
++            }
++            s->node[id].fan_hub = true;
++        }
++    }
+     if (s->misflash_str && *s->misflash_str) {
+         unsigned long pos, id;
+         const char *end;
+@@ -406,6 +439,7 @@
+         }
+     }
+     qdev_init_gpio_in_named(dev, strobe_in, "strobe", 1);
++    qdev_init_gpio_in_named(dev, ready_in, "ready", MAX_NODES);
+     s->init_done.notify = chain_init_done;
+     qemu_add_machine_init_done_notifier(&s->init_done);
+     return;
+@@ -437,6 +471,7 @@
+ static Property chain_properties[] = {
+     DEFINE_PROP_STRING("nodes", I2SPIChainState, nodes_str),
+     DEFINE_PROP_STRING("links", I2SPIChainState, links_str),
++    DEFINE_PROP_STRING("fan-hubs", I2SPIChainState, fan_hubs_str),
+     DEFINE_PROP_STRING("misflash", I2SPIChainState, misflash_str),
+     DEFINE_PROP_UINT8("version", I2SPIChainState, version, 3),
+     DEFINE_PROP_END_OF_LIST(),
+diff --git a/tests/qtest/esp32s3-i2spi-test.c b/tests/qtest/esp32s3-i2spi-test.c
+index 390b46f..1111111 100644
+--- a/tests/qtest/esp32s3-i2spi-test.c
++++ b/tests/qtest/esp32s3-i2spi-test.c
+@@ -43,6 +43,7 @@
+ 
+ #define PIN_STROBE      10
+ #define PIN_DIRECT_CS   7
++#define PIN_READY       11
+ #define CHAIN           0x13
+ 
+ enum { ARM = 0x01, DISARM_ALL = 0x02, POWER_ALL = 0x03, SET_CS = 0x10, SET_MODE = 0x11,
+@@ -59,7 +60,8 @@
+     "-device esp32s3.pin-link,pin=7,dev=imu4,line=ssi-gpio-cs,pull=up " \
+     "-device i2spi-chain,bus=i2c0,address=0x13,id=chain,%s" \
+     "links=0x10=imu1:0x11=imu2:0x20=imu3 " \
+-    "-device esp32s3.pin-link,pin=10,dev=chain,line=strobe,pull=up "
++    "-device esp32s3.pin-link,pin=10,dev=chain,line=strobe,pull=up " \
++    "-device esp32s3.pin-link,pin=11,dev=chain,line=ready,n=1,pull=down "
+ 
+ static QTestState *board(const char *chain_opts)
+ {
+@@ -77,7 +79,8 @@
+     qtest_writel(qts, SPI_MISC, 0x3F);              /* No hardware CS: GPIOs */
+     qtest_writel(qts, SPI_USER, BIT(0) | BIT(27) | BIT(28));
+     qtest_writel(qts, OUT_W1TS, BIT(PIN_STROBE) | BIT(PIN_DIRECT_CS));
+-    qtest_writel(qts, ENABLE_W1TS, BIT(PIN_STROBE) | BIT(PIN_DIRECT_CS));
++    qtest_writel(qts, ENABLE_W1TS,
++                 BIT(PIN_STROBE) | BIT(PIN_DIRECT_CS) | BIT(PIN_READY));
+     return qts;
+ }
+ 
+@@ -206,6 +209,45 @@
+     qtest_quit(qts);
+ }
+ 
++static void test_fan_hub_ready(void)
++{
++    QTestState *qts = board("nodes=1:1,fan-hubs=1,");
++    uint8_t id[4];
++
++    /* The selector advertises support; the READY pull-down starts in not-ready. */
++    identify(qts, 1, id);
++    g_assert_cmphex(id[0], ==, 0x5c);
++    g_assert_cmphex(id[3] & 0x30, ==, 0x20);
++
++    /* The identity response samples the input on every read, not on IDENTIFY. */
++    pin(qts, PIN_READY, 1);
++    identify(qts, 1, id);
++    g_assert_cmphex(id[3] & 0x30, ==, 0x30);
++
++    pin(qts, PIN_READY, 0);
++    identify(qts, 1, id);
++    g_assert_cmphex(id[3] & 0x30, ==, 0x20);
++
++    /* Fan hubs are locally powered; legacy sensor-rail commands cannot gate the S3. */
++    g_assert_true(frame(qts, POWER_ALL, 0, 1));
++    g_assert_true(frame(qts, SET_SENSOR_POWER, 0x10, 1));
++    g_assert_true(frame(qts, SET_SENSOR_RESET, 0x10, 1));
++    identify(qts, 1, id);
++    g_assert_cmphex(id[3] & 0x3c, ==, 0x20);
++    g_assert_cmpuint(qom_u32(qts, "chain", "powered"), ==, 0);
++
++    /* A fan-hub SPI target is selectable without a remote-sensor power command. */
++    g_assert_true(frame(qts, ARM, 0x10, 0));
++    g_assert_cmphex(read_reg(qts, PIN_STROBE, WHO_AM_I), ==, 0xe9);
++
++    /* Selector reset does not manufacture READY; the external input stays authoritative. */
++    pin(qts, PIN_READY, 1);
++    g_assert_true(frame(qts, RESET_ALL, 0, 0));
++    identify(qts, 1, id);
++    g_assert_cmphex(id[3] & 0x30, ==, 0x30);
++    qtest_quit(qts);
++}
++
+ static void test_power_and_one_hot(void)
+ {
+     QTestState *qts = board("nodes=1:2/2,");
+@@ -332,6 +374,7 @@
+ {
+     g_test_init(&argc, &argv, NULL);
+     qtest_add_func("/esp32s3/i2spi/identity", test_identity);
++    qtest_add_func("/esp32s3/i2spi/fan-hub-ready", test_fan_hub_ready);
+     qtest_add_func("/esp32s3/i2spi/power-and-one-hot", test_power_and_one_hot);
+     qtest_add_func("/esp32s3/i2spi/software-cs", test_software_cs);
+     qtest_add_func("/esp32s3/i2spi/bad-frames", test_bad_frames);
+-- 
+2.43.0
