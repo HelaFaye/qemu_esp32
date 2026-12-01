@@ -22,7 +22,7 @@ Signed-off-by: OpenAI <noreply@openai.com>
  hw/misc/meson.build       |   1 +
  hw/xtensa/esp32s3.c       |  25 +--
  include/hw/misc/esp32s3_ledc.h |  35 ++++
- tests/qtest/esp32s3-ledc-test.c | 130 ++++++++++++++
+ tests/qtest/esp32s3-ledc-test.c | 134 +
  tests/qtest/meson.build   |   2 +-
  6 files changed, 499 insertions(+), 14 deletions(-)
  create mode 100644 hw/misc/esp32s3_ledc.c
@@ -496,16 +496,16 @@ diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
 index 06e490e..3f01cfa 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
-@@ -55,6 +55,7 @@
+@@ -55,2 +55,3 @@
  #include "hw/misc/esp32s3_rtc_cntl.h"
 +#include "hw/misc/esp32s3_ledc.h"
  #include "hw/xtensa/esp32s3_intc.h"
-@@ -126,6 +127,7 @@ typedef struct Esp32s3SocState {
+@@ -126,3 +127,4 @@ typedef struct Esp32s3SocState {
      ESP32S3UARTState uart[ESP32S3_UART_COUNT];
      ESP32S3GPIOState gpio;
 +    ESP32S3LEDCState ledc;
      Esp32s3RngState rng;
-@@ -605,10 +607,8 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -605,7 +607,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  #define ESP32S3_MAC_BLOCK_START        0x60033000
  #define ESP32S3_MAC_BLOCK_WORDS        2048
 -#define ESP32S3_LEDC_BLOCK_START       0x60019000
@@ -514,7 +514,7 @@ index 06e490e..3f01cfa 100644
 -                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS +
 -                                  ESP32S3_LEDC_BLOCK_WORDS];
 +                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS];
-@@ -643,11 +643,6 @@ static bool esp32s3_ana_word(hwaddr a, unsigned *i)
+@@ -643,7 +643,2 @@ static bool esp32s3_ana_word(hwaddr a, unsigned *i)
 -    if (a >= ESP32S3_LEDC_BLOCK_START && a < ESP32S3_LEDC_BLOCK_START + 4 * ESP32S3_LEDC_BLOCK_WORDS) {
 -        *i = ESP32S3_ANA_BLOCK_WORDS + ESP32S3_SENS_BLOCK_WORDS + ESP32S3_BB_BLOCK_WORDS +
 -             ESP32S3_MAC_BLOCK_WORDS + (a - ESP32S3_LEDC_BLOCK_START) / 4;
@@ -522,14 +522,14 @@ index 06e490e..3f01cfa 100644
 -    }
      return false;
  }
-@@ -758,6 +750,7 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -758,5 +753,6 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "spi1", &ss->spi1, TYPE_ESP32S3_SPI);
      object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
      object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
      object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
 +    object_initialize_child(OBJECT(ss), "ledc", &ss->ledc, TYPE_ESP32S3_LEDC);
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
-@@ -890,6 +883,18 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -890,5 +883,16 @@ static void esp32s3_machine_init(MachineState *machine)
          sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 0,
                             qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
      }
@@ -551,7 +551,7 @@ new file mode 100644
 index 0000000..97a4e200
 --- /dev/null
 +++ b/include/hw/misc/esp32s3_ledc.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,15 @@
 +/*
 + * ESP32-S3 LEDC peripheral
 + *
@@ -711,7 +711,7 @@ diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
 index 5e372c1..1e5c91a 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -275,7 +275,7 @@ qtests_xtensa = \
+@@ -275,2 +275,2 @@ qtests_xtensa = \
 -  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test'] : []) + \
 +  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-ledc-test', 'esp32s3-mmu-test'] : []) + \
    (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
