@@ -82,7 +82,7 @@ i = 0
 while i < len(patch_lines):
     line = patch_lines[i]
     if line.startswith("diff --git "):
-        in_soc = line.rstrip("\\r\\n") == "diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c"
+        in_soc = line.rstrip(chr(13) + chr(10)) == "diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c"
         i += 1
         continue
     if not in_soc or not line.startswith("@@"):
