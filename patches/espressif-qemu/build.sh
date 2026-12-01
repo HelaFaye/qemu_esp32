@@ -61,7 +61,7 @@ git -C "$DIR" checkout -q --detach "$COMMIT"
 # new blob recorded in its diff header. This catches context-offset applications.
 for PATCH in "$HERE"/*.patch; do
     PATCH_NAME=${PATCH##*/}
-    if ! git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$PATCH"; then
+    if ! git -C "$DIR" -c user.name=build -c user.email=build@localhost am --3way -q "$PATCH"; then
         echo "error: failed applying $PATCH_NAME" >&2
         echo "SoC source blob at failure:" >&2
         if [ -f "$DIR/hw/xtensa/esp32s3.c" ]; then
