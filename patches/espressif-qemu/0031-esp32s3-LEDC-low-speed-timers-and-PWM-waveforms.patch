@@ -409,7 +409,7 @@ index 0000000..4db0910
 +         * register readback or in the active timer configuration. */
 +        uint32_t new_conf = value & ~(TIMER_PARA_UP | TIMER_RESET);
 +        s->timer_conf_reg[timer] = new_conf;
-+        uint32_t active_conf = old_conf & ~TIMER_PAUSE;
++        uint32_t active_conf = old_conf & ~(TIMER_RESET | TIMER_PAUSE);
 +
 +        /* PAUSE takes effect without the parameter-update strobe. */
 +        active_conf |= new_conf & TIMER_PAUSE;
