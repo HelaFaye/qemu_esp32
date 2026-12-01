@@ -42,8 +42,8 @@ index 0000000..4db0910
 + * The model schedules only output transitions against virtual time. The
 + * GPIO matrix receives LEDC_LS_SIG_OUT0..7 on signals 73..80.
 + *
-+ * This initial model covers low-speed timers/channels, the global APB and XTAL clock sources
-+ * sources, pause/reset, counter readback and integer duty output. High-speed
++ * This initial model covers low-speed timers/channels, the global APB and XTAL clock sources,
++ * pause/reset, counter readback and integer duty output. High-speed
 + * mode, hardware fade sequencing and fractional-duty dithering are not
 + * modeled.
 + *
