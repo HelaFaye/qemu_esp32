@@ -532,7 +532,7 @@ index 7b96e2f..3f01cfa 100644
      ESP32S3RmtState rmt;                /* RMT: the transmit side */
      ESP32S3SdrState sdr;                /* The radio's dump engine: raw I/Q */
 +    ESP32S3LEDCState ledc;
-     Esp32s3TWAIState twai;
+     Esp32S3TWAIState twai;
 @@ -605,7 +607,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  #define ESP32S3_MAC_BLOCK_START        0x60033000
  #define ESP32S3_MAC_BLOCK_WORDS        2048
@@ -577,7 +577,7 @@ new file mode 100644
 index 0000000..97a4e200
 --- /dev/null
 +++ b/include/hw/misc/esp32s3_ledc.h
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,14 @@
 +/*
 + * ESP32-S3 LEDC peripheral
 + *
@@ -592,7 +592,6 @@ index 0000000..97a4e200
 +
 +#define ESP32S3_LEDC_SIG_OUT "sig-out"
 +#define ESP32S3_LEDC_SIGNAL_COUNT 8
-+
 diff --git a/tests/qtest/esp32s3-ledc-test.c b/tests/qtest/esp32s3-ledc-test.c
 new file mode 100644
 index 0000000..cc013250
