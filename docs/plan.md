@@ -129,7 +129,7 @@ records pads in virtual time; PulseView opens its captures.
 | GP-SPI SCLK, MOSI (MISO in) | No: bytes move at bus level | Edges from the clock divider and mode, per bit |
 | I2C SCL/SDA | No | Start, bits, ACK, stop at the configured SCL timing |
 | UART TX (RX in) | No | Bits at the baud divider |
-| LEDC | No | PWM from timer, divider, duty, fades |
+| LEDC low speed | Yes: timer, divider, HPOINT/duty latching and PWM edges on GPIO-matrix outputs | High-speed mode and fade sequencing; compare period and coarse duty with the 24 MHz analyzer, but use a faster instrument to resolve a 10-bit duty step (about 39.1 ns at 25 kHz) |
 | RMT | No (decoded only) | Symbols' levels and durations on the channel's pin |
 | Button and encoder inputs | Yes (edges 2 ms apart, settable) | |
 
@@ -168,3 +168,27 @@ known to one sample.
 
 Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays within
 1 %; decoded content identical.
+
+## 5. ESP32-S3 fan-array controller V1
+
+The first fan-controller firmware line uses the ESP32-S3 SuperMini, four low-speed
+LEDC channels at 25 kHz / 10-bit duty, PCNT tach counting and GPIO falling-edge
+timestamps. The QEMU work follows those driver-visible peripheral contracts; it does
+not substitute a fan thermal or acoustic plant for the MI50 cooling simulator.
+
+| Component | State | Next acceptance |
+|---|---|---|
+| Low-speed LEDC | Model and qtest added on [wip/fan-v1-ledc-pcnt-waveforms](https://github.com/HelaFaye/qemu_esp32/tree/wip/fan-v1-ledc-pcnt-waveforms); CI has not yet validated the patch series | Build applies all 31 patches; qtest demonstrates four independent 25 kHz / 10-bit outputs, duty/HPOINT latching, GPIO-matrix routing, pause and reset |
+| PCNT | Not implemented | Four S3 units with GPIO edge selection, signed counters, high/low limits, enable/clear/start/stop and APB-clock glitch filtering; the fan configuration's 1,000 ns threshold corresponds to 80 APB cycles at 80 MHz |
+| Tach signal source | Not implemented | A deterministic virtual-time pulse source with per-port RPM, pulses-per-revolution, pulse width, stall and edge-drop controls, connected through esp32s3.pin-link |
+| Firmware integration | Boot smoke only; it keeps fan outputs disabled | Run the V1 firmware with outputs enabled after LEDC and PCNT are modeled; verify measured duty, count-derived RPM, GPIO timestamp path, timeout and recovery behavior |
+
+The tachometer PCNT filter and the separate GPIO ISR path must remain independent:
+the PCNT unit may reject a sub-threshold pulse while the GPIO input still observes its
+edge. The firmware also applies its own 2 ms minimum-edge interval; that is software
+behavior, not a second hardware PCNT filter.
+
+After the device qtests, validate the same firmware on a real SuperMini and in QEMU.
+Use the logic analyzer for PWM period/coarse duty and tach pulse timing; resolving an
+individual 10-bit duty step at 25 kHz requires sample spacing below one 39.1 ns duty
+quantum, so the 24 MHz capture setup is not sufficient for that particular acceptance.
