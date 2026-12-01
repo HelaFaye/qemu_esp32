@@ -535,7 +535,7 @@ index 7b96e2f..3f01cfa 100644
      ESP32S3SdrState sdr;                /* The radio's dump engine: raw I/Q */
 +    ESP32S3LEDCState ledc;
      Esp32S3TWAIState twai;
-@@ -646,9 +648,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -644,9 +646,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  #define ESP32S3_MAC_BLOCK_START        0x60033000
  #define ESP32S3_MAC_BLOCK_WORDS        2048
 -/* LEDC (PWM): kept, so its drivers read back their timers' dividers and resolutions (a
