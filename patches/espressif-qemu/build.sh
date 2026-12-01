@@ -57,73 +57,36 @@ git -C "$DIR" fetch -q --depth 1 origin "$COMMIT"
 git -C "$DIR" checkout -q --detach "$COMMIT"
 
 # Apply the series one commit at a time so CI identifies the exact failing patch.
-# For every SoC integration patch, compare the resulting source blob with the
-# new blob recorded in its diff header. This catches context-offset applications.
+# The LEDC patch's esp32s3.c section is applied with exact byte-context matching:
+# git apply rejects that section despite identical indexed/worktree preimages.
 for PATCH in "$HERE"/*.patch; do
     PATCH_NAME=${PATCH##*/}
-    if ! git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$PATCH"; then
-        echo "error: failed applying $PATCH_NAME" >&2
-        echo "SoC source blob at failure:" >&2
-        if [ -f "$DIR/hw/xtensa/esp32s3.c" ]; then
-            git -C "$DIR" hash-object hw/xtensa/esp32s3.c >&2
-            sed -n '635,705p' "$DIR/hw/xtensa/esp32s3.c" >&2
-        fi
-        echo "Staged SoC index entry:" >&2
-        git -C "$DIR" ls-files -s -- hw/xtensa/esp32s3.c >&2
-        echo "Worktree SoC blob:" >&2
-        git -C "$DIR" hash-object hw/xtensa/esp32s3.c >&2
-        echo "Index SoC blob:" >&2
-        git -C "$DIR" show :hw/xtensa/esp32s3.c | git -C "$DIR" hash-object --stdin >&2
-        echo "Cached/worktree diff:" >&2
-        git -C "$DIR" diff --cached -- hw/xtensa/esp32s3.c >&2
-        git -C "$DIR" diff -- hw/xtensa/esp32s3.c >&2
-        echo "Index-only patch check:" >&2
-        git -C "$DIR" apply --cached --verbose --check "$PATCH" || true
-        # Compare each old-side hunk to the exact preimage before asking Git
-        # to apply it. This distinguishes bad hunk context from apply machinery.
-        python3 - "$PATCH" "$DIR/hw/xtensa/esp32s3.c" <<'PY'
-import pathlib
-import sys
+    case "$PATCH_NAME" in
+        0031-esp32s3-LEDC-low-speed-timers-and-PWM-waveforms.patch)
+            TMP_PATCH_DIR=$(mktemp -d)
+            trap 'rm -rf "$TMP_PATCH_DIR"' EXIT
+            python3 "$HERE/apply_exact_file_hunks.py" extract \
+                "$PATCH" hw/xtensa/esp32s3.c \
+                "$TMP_PATCH_DIR/other-files.patch" "$TMP_PATCH_DIR/esp32s3.c.diff"
+            git -C "$DIR" -c user.name=build -c user.email=build@localhost \
+                am -q "$TMP_PATCH_DIR/other-files.patch"
+            python3 "$HERE/apply_exact_file_hunks.py" apply \
+                "$TMP_PATCH_DIR/esp32s3.c.diff" "$DIR/hw/xtensa/esp32s3.c"
+            git -C "$DIR" add -- hw/xtensa/esp32s3.c
+            git -C "$DIR" -c user.name=build -c user.email=build@localhost \
+                commit -q -m "esp32s3: integrate LEDC peripheral"
+            rm -rf "$TMP_PATCH_DIR"
+            trap - EXIT
+            ;;
+        *)
+            if ! git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$PATCH"; then
+                echo "error: failed applying $PATCH_NAME" >&2
+                git -C "$DIR" status --short >&2
+                exit 1
+            fi
+            ;;
+    esac
 
-# Preserve line terminators so CRLF/LF differences remain visible.
-patch_lines = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8").splitlines(keepends=True)
-source_lines = pathlib.Path(sys.argv[2]).read_bytes().decode("utf-8").splitlines(keepends=True)
-in_soc = False
-i = 0
-while i < len(patch_lines):
-    line = patch_lines[i]
-    if line.startswith("diff --git "):
-        in_soc = line.rstrip(chr(13) + chr(10)) == "diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c"
-        i += 1
-        continue
-    if not in_soc or not line.startswith("@@"):
-        i += 1
-        continue
-    header = line
-    old = []
-    i += 1
-    while i < len(patch_lines) and not patch_lines[i].startswith("@@") and not patch_lines[i].startswith("diff --git "):
-        item = patch_lines[i]
-        if item.startswith(" ") or item.startswith("-"):
-            old.append(item[1:])
-        i += 1
-    matches = [n for n in range(len(source_lines) - len(old) + 1)
-               if source_lines[n:n + len(old)] == old]
-    print(f"preimage {header}: " +
-          (f"exact context at source line(s) {[n + 1 for n in matches]}" if matches
-           else "NO exact old-side context match"))
-    if not matches:
-        print("Expected old-side context:", [repr(x) for x in old])
-        pos = int(header.split()[1].split(",")[0][1:]) - 1
-        print("Source at declared line:", [repr(x) for x in source_lines[pos:pos + len(old)]])
-PY
-        git -C "$DIR" apply --verbose --check "$PATCH" || true
-        echo "SoC source around the failed integration:" >&2
-        nl -ba "$DIR/hw/xtensa/esp32s3.c" | sed -n '635,705p;1040,1075p' >&2
-        git -C "$DIR" status --short >&2
-
-        exit 1
-    fi
     if grep -q '^diff --git a/hw/xtensa/esp32s3.c ' "$PATCH"; then
         EXPECTED=$(awk '
             /^diff --git a\/hw\/xtensa\/esp32s3.c / { in_file=1; next }
@@ -137,7 +100,7 @@ PY
             }
         ' "$PATCH")
         ACTUAL=$(git -C "$DIR" hash-object hw/xtensa/esp32s3.c)
-        printf 'SoC patch %s: expected blob prefix %s, actual %s\n' "$PATCH_NAME" "$EXPECTED" "$ACTUAL"
+        printf 'SoC patch %s: expected blob prefix %s, actual %s\\n' "$PATCH_NAME" "$EXPECTED" "$ACTUAL"
         case "$ACTUAL" in
             "$EXPECTED"*) ;;
             *)
