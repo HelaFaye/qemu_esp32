@@ -4,7 +4,7 @@ Date: Mon, 30 Nov 2026 17:00:00 +0000
 Subject: [PATCH 31/31] esp32s3: model low-speed LEDC timers and GPIO waveforms
 
 Replace patch 0018's LEDC register-only storage with a low-speed LEDC device.
-Model the four low-speed timers and eight channels, APB/REF_TICK selection,
+Model the four low-speed timers and eight channels, global APB/XTAL clock selection,
 Q8 divider timing, timer counter readback, duty latching and PWM edges on the
 GPIO matrix's LEDC_LS_SIG_OUT0..7 signals.
 
@@ -45,7 +45,7 @@ index 0000000..4db0910
 + * The model schedules only output transitions against virtual time. The
 + * GPIO matrix receives LEDC_LS_SIG_OUT0..7 on signals 73..80.
 + *
-+ * This initial model covers low-speed timers/channels, APB and REF_TICK
++ * This initial model covers low-speed timers/channels, the global APB and XTAL clock sources
 + * sources, pause/reset, counter readback and integer duty output. High-speed
 + * mode, hardware fade sequencing and fractional-duty dithering are not
 + * modeled.
@@ -85,7 +85,6 @@ index 0000000..4db0910
 +#define CH_DUTY_START          BIT(31)
 +
 +#define TIMER_PARA_UP          BIT(25)
-+#define TIMER_TICK_SELECT      BIT(24)
 +#define TIMER_RESET            BIT(23)
 +#define TIMER_PAUSE            BIT(22)
 +#define TIMER_DIVIDER_MASK     0x3ffff
