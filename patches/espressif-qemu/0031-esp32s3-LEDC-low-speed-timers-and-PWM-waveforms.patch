@@ -18,7 +18,7 @@ The qtest routes four outputs through the S3 GPIO matrix, checks independent
 
 Signed-off-by: OpenAI <noreply@openai.com>
 ---
- hw/misc/esp32s3_ledc.c     | 320 +++++++++++++++++++++++++++++++++++++++
+ hw/misc/esp32s3_ledc.c     | 445 +
  hw/misc/meson.build       |   1 +
  hw/xtensa/esp32s3.c       |  25 +--
  include/hw/misc/esp32s3_ledc.h |  35 ++++
@@ -34,7 +34,7 @@ new file mode 100644
 index 0000000..4db0910
 --- /dev/null
 +++ b/hw/misc/esp32s3_ledc.c
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,445 @@
 +/*
 + * ESP32-S3 LEDC low-speed PWM peripheral
 + *
@@ -134,14 +134,6 @@ index 0000000..4db0910
 +    return s->timer_conf_active[timer] & TIMER_RESOLUTION_MASK;
 +}
 +
-+static bool ledc_timer_running(ESP32S3LEDCState *s, unsigned timer)
-+{
-+    uint32_t conf = s->timer_conf_active[timer];
-+    return ledc_divider(s, timer) != 0 &&
-+           ledc_resolution(s, timer) != 0 &&
-+           !(conf & (TIMER_RESET | TIMER_PAUSE));
-+}
-+
 +static uint32_t ledc_timer_count(ESP32S3LEDCState *s, unsigned timer,
 +                                 uint64_t now, uint64_t *fraction)
 +{
@@ -168,7 +160,7 @@ index 0000000..4db0910
 +        }
 +        return (uint32_t)(s->timer_counter_base[timer] % period);
 +    }
-++    denominator = (uint64_t)divider * NS_PER_SECOND;
++    denominator = (uint64_t)divider * NS_PER_SECOND;
 +    numerator = (__uint128_t)(now - s->timer_epoch_ns[timer]) *
 +                source * LEDC_DIV_FRACTION;
 +    whole = numerator / denominator;
@@ -233,7 +225,8 @@ index 0000000..4db0910
 +        ledc_set_output(s, channel, !!(ch->conf0 & CH_IDLE_LEVEL));
 +        return;
 +    }
-+    if (!ledc_timer_running(s, timer) || resolution == 0) {
++    if (!ledc_divider(s, timer) || resolution == 0 ||
++        (s->timer_conf_active[timer] & TIMER_RESET)) {
 +        ledc_set_output(s, channel, !!(ch->conf0 & CH_IDLE_LEVEL));
 +        return;
 +    }
@@ -254,7 +247,9 @@ index 0000000..4db0910
 +    }
 +    ledc_set_output(s, channel, level);
 +
-+    if (duty == 0 || duty >= period) {
++    /* A paused timer freezes both its count and the pin's current level. */
++    if ((s->timer_conf_active[timer] & TIMER_PAUSE) ||
++        duty == 0 || duty >= period) {
 +        return;
 +    }
 +
@@ -577,7 +572,7 @@ new file mode 100644
 index 0000000..cc013250
 --- /dev/null
 +++ b/tests/qtest/esp32s3-ledc-test.c
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,134 @@
 +/*
 + * QTest for ESP32-S3 low-speed LEDC PWM outputs.
 + *
@@ -690,9 +685,11 @@ index 0000000..cc013250
 +    qtest_clock_step(qts, 1000);
 +    g_assert_true(pin_level(qts, 4));
 +
-+    /* Pause the timer at its current count; the output becomes the idle level. */
++    /* Pause freezes the current counter phase and output level. */
 +    qtest_writel(qts, TIMER_CONF(0), ((800u << 4) | 10u) | BIT(22) | BIT(25));
-+    g_assert_false(pin_level(qts, 4));
++    g_assert_true(pin_level(qts, 4));
++    qtest_clock_step(qts, 10000);
++    g_assert_true(pin_level(qts, 4));
 +
 +    /* Disable the channel output independently of the timer. */
 +    qtest_writel(qts, CH_CONF0(0), BIT(4));
