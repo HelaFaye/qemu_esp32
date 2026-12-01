@@ -509,30 +509,30 @@ index 0000000..4db0910
 +
 +type_init(esp32s3_ledc_register_types)
 diff --git a/hw/misc/meson.build b/hw/misc/meson.build
-index 0bcb7eb..2c1b701 100644
+index e46019c..2c1b701 100644
 --- a/hw/misc/meson.build
 +++ b/hw/misc/meson.build
-@@ -267,6 +267,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
-   'esp32c3_jtag.c',
+@@ -268,6 +268,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
    'esp32s3_rtc_cntl.c',
    'esp32s3_rng.c',
-+  'esp32s3_ledc.c',
    'esp32s3_rmt.c',
+   'esp32s3_sdr.c',
++  'esp32s3_ledc.c',
    'esp32s3_pms.c',
    'esp_hmac.c',
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 06e490e..3f01cfa 100644
+index 7b96e2f..3f01cfa 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -55,2 +55,3 @@
  #include "hw/misc/esp32s3_rtc_cntl.h"
 +#include "hw/misc/esp32s3_ledc.h"
  #include "hw/xtensa/esp32s3_intc.h"
-@@ -126,3 +127,4 @@ typedef struct Esp32s3SocState {
-     ESP32S3UARTState uart[ESP32S3_UART_COUNT];
-     ESP32S3GPIOState gpio;
+@@ -134,3 +135,4 @@ typedef struct Esp32s3SocState {
+     ESP32S3RmtState rmt;                /* RMT: the transmit side */
+     ESP32S3SdrState sdr;                /* The radio's dump engine: raw I/Q */
 +    ESP32S3LEDCState ledc;
-     Esp32s3RngState rng;
+     Esp32s3TWAIState twai;
 @@ -605,7 +607,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  #define ESP32S3_MAC_BLOCK_START        0x60033000
  #define ESP32S3_MAC_BLOCK_WORDS        2048
@@ -550,13 +550,11 @@ index 06e490e..3f01cfa 100644
 -    }
      return false;
  }
-@@ -758,5 +753,6 @@ static void esp32s3_machine_init(MachineState *machine)
-     object_initialize_child(OBJECT(ss), "spi1", &ss->spi1, TYPE_ESP32S3_SPI);
-     object_initialize_child(OBJECT(ss), "efuse", &ss->efuse, TYPE_ESP32S3_EFUSE);
-     object_initialize_child(OBJECT(ss), "jtag", &ss->jtag, TYPE_ESP32C3_JTAG);
-     object_initialize_child(OBJECT(ss), "gpio", &ss->gpio, TYPE_ESP32S3_GPIO);
-+    object_initialize_child(OBJECT(ss), "ledc", &ss->ledc, TYPE_ESP32S3_LEDC);
+@@ -916,3 +916,4 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
+     object_initialize_child(OBJECT(ss), "rmt", &ss->rmt, TYPE_ESP32S3_RMT);
+     object_initialize_child(OBJECT(ss), "sdr", &ss->sdr, TYPE_ESP32S3_SDR);
++    object_initialize_child(OBJECT(ss), "ledc", &ss->ledc, TYPE_ESP32S3_LEDC);
 @@ -890,5 +883,16 @@ static void esp32s3_machine_init(MachineState *machine)
          sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 0,
                             qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
@@ -736,24 +734,24 @@ index 0000000..cc013250
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 5e372c1..1e5c91a 100644
+index aef1659..1e5c91a 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
 @@ -275,2 +275,2 @@ qtests_xtensa = \
--  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test'] : []) + \
-+  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-ledc-test', 'esp32s3-mmu-test'] : []) + \
+-  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-ledc-test'] : []) + \
    (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
 
 diff --git a/tests/qtest/esp32s3-phy-test.c b/tests/qtest/esp32s3-phy-test.c
-index 652cb89..1d64f29 100644
+index 720636e..1d64f29 100644
 --- a/tests/qtest/esp32s3-phy-test.c
 +++ b/tests/qtest/esp32s3-phy-test.c
-@@ -16,10 +16,12 @@ static void test_kept(void)
+@@ -17,8 +17,10 @@ static void test_kept(void)
  {
      QTestState *qts = qtest_init("-machine esp32s3");
--    const uint32_t regs[] = { 0x6000E000, 0x60008800 + 0x40, 0x60006144, 0x60033c34,
+-    const uint32_t regs[] = { 0x6000E044, 0x60008800 + 0x40, 0x60006144, 0x60033c34,
 -                              0x600190A0 /* LEDC timer 0's divider */ };
-+    const uint32_t regs[] = { 0x6000E000, 0x60008800 + 0x40, 0x60006144, 0x60033c34 };
++    const uint32_t regs[] = { 0x6000E044, 0x60008800 + 0x40, 0x60006144, 0x60033c34 };
      for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
          qtest_writel(qts, regs[i], 0x12345678);
          g_assert_cmphex(qtest_readl(qts, regs[i]), ==, 0x12345678);
@@ -761,8 +759,4 @@ index 652cb89..1d64f29 100644
 +    /* LEDC masks reserved bits and applies timer parameters on PARA_UP. */
 +    qtest_writel(qts, 0x600190A0, 0x0200320A); /* divider 800, resolution 10 */
 +    g_assert_cmphex(qtest_readl(qts, 0x600190A0), ==, 0x0000320A);
-     qtest_quit(qts);
- }
-
--- 
-2.43.0
++    /* The analog I2C master's command word (0x6000E000) isn't a plain register: a write
