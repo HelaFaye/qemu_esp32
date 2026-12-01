@@ -745,7 +745,7 @@ diff --git a/tests/qtest/esp32s3-phy-test.c b/tests/qtest/esp32s3-phy-test.c
 index 720636e..1d64f29 100644
 --- a/tests/qtest/esp32s3-phy-test.c
 +++ b/tests/qtest/esp32s3-phy-test.c
-@@ -17,9 +17,11 @@ static void test_kept(void)
+@@ -17,16 +17,18 @@ static void test_kept(void)
  {
      QTestState *qts = qtest_init("-machine esp32s3");
 -    const uint32_t regs[] = { 0x6000E044, 0x60008800 + 0x40, 0x60006144, 0x60033c34,
@@ -759,3 +759,13 @@ index 720636e..1d64f29 100644
 +    qtest_writel(qts, 0x600190A0, 0x0200320A); /* divider 800, resolution 10 */
 +    g_assert_cmphex(qtest_readl(qts, 0x600190A0), ==, 0x0000320A);
      /* The analog I2C master's command word (0x6000E000) isn't a plain register: a write
+      * (bit 24) sets the analog register it addresses, a read command finds that
+      * register's value in bits 23:16, and it's never busy (bit 25) */
+     qtest_writel(qts, 0x6000E000, 0x05000000 | 0x5a << 16 | 3 << 8 | 0x67);
+     qtest_writel(qts, 0x6000E000, 0x04000000 | 3 << 8 | 0x67);
+     g_assert_cmphex(qtest_readl(qts, 0x6000E000), ==, 0x04000000 | 0x5a << 16 | 3 << 8 | 0x67);
+     qtest_quit(qts);
+ }
+-- 
+2.43.0
+
