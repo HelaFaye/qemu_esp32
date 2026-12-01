@@ -722,7 +722,7 @@ diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
 index 5e372c1..1e5c91a 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
-@@ -275,3 +275,2 @@ qtests_xtensa = \
+@@ -275,2 +275,2 @@ qtests_xtensa = \
 -  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test'] : []) + \
 +  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-ledc-test', 'esp32s3-mmu-test'] : []) + \
    (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
