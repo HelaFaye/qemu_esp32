@@ -4,6 +4,8 @@ What comes next for the emulated boards, in order. Each item is done when real f
 runs it as a test case in CI (`firmware/`), with qtests for the device models it needed
 ([testing](testing.md)).
 
+The current implementation state, CI record and resumable handoff are in [progress.md](progress.md).
+
 ## 1. gbagate's boards
 
 | Item | State |
@@ -173,22 +175,27 @@ Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays 
 
 The first fan-controller firmware line uses the ESP32-S3 SuperMini, four low-speed
 LEDC channels at 25 kHz / 10-bit duty, PCNT tach counting and GPIO falling-edge
-timestamps. The QEMU work follows those driver-visible peripheral contracts; it does
+timestamps. QEMU should model those driver-visible digital peripherals; it should
 not substitute a fan thermal or acoustic plant for the MI50 cooling simulator.
 
 | Component | State | Next acceptance |
 |---|---|---|
-| Low-speed LEDC | Model and qtest added on [wip/fan-v1-ledc-pcnt-waveforms](https://github.com/HelaFaye/qemu_esp32/tree/wip/fan-v1-ledc-pcnt-waveforms); CI has not yet validated the patch series | Build applies all 31 patches; qtest demonstrates four independent 25 kHz / 10-bit outputs, duty/HPOINT latching, GPIO-matrix routing, pause and reset |
-| PCNT | Not implemented | Four S3 units with GPIO edge selection, signed counters, high/low limits, enable/clear/start/stop and APB-clock glitch filtering; the fan configuration's 1,000 ns threshold corresponds to 80 APB cycles at 80 MHz |
-| Tach signal source | Not implemented | A deterministic virtual-time pulse source with per-port RPM, pulses-per-revolution, pulse width, stall and edge-drop controls, connected through esp32s3.pin-link |
-| Firmware integration | Boot smoke only; it keeps fan outputs disabled | Run the V1 firmware with outputs enabled after LEDC and PCNT are modeled; verify measured duty, count-derived RPM, GPIO timestamp path, timeout and recovery behavior |
+| Low-speed LEDC | Patch 0031 adds the low-speed device and qtest on [wip/fan-v1-ledc-pcnt-waveforms](https://github.com/HelaFaye/qemu_esp32/tree/wip/fan-v1-ledc-pcnt-waveforms); [PR #3](https://github.com/HelaFaye/qemu_esp32/pull/3) is draft and CI is pending | Apply the full 31-patch stack, compile QEMU, pass `esp32s3-ledc-test` and the full Espressif QEMU qtest workflow on the current PR head. See [progress.md](progress.md) for exact commit/run IDs and the previous patch-application failure. |
+| PCNT | Not implemented; ESP-IDF 5.5.6 register audit completed | Model four units / two channels, signed counters, edge and level actions, limits, reset/pause, watchpoint interrupts and APB-cycle glitch filtering. Extend GPIO-matrix input routing so selected pin levels reach PCNT pulse/control inputs. S3 base: `0x60017000`; 1,000 ns at 80 MHz APB = 80 filter cycles. |
+| Tach signal source | Not implemented | After PCNT and GPIO input routing pass their qtests, add deterministic virtual-time pulses per port with RPM, pulses/revolution, pulse width, stall, dropped edges and seeded jitter; connect through the normal `esp32s3.pin-link` GPIO path. |
+| Firmware integration | Boot smoke only; fan outputs are disabled in the current QEMU check | Run the V1 firmware with outputs enabled after LEDC and PCNT are validated. Check PWM pins, PCNT counts, the independent GPIO timestamp ISR, RPM changes, timeout/recovery and queue-drop behavior. |
 
-The tachometer PCNT filter and the separate GPIO ISR path must remain independent:
-the PCNT unit may reject a sub-threshold pulse while the GPIO input still observes its
-edge. The firmware also applies its own 2 ms minimum-edge interval; that is software
-behavior, not a second hardware PCNT filter.
+The PCNT hardware glitch filter and GPIO edge timestamp path are independent. PCNT
+can reject a sub-threshold pulse while the GPIO pad transition still reaches the
+timestamp ISR. The firmware's 2 ms minimum-edge interval is a separate software
+guard, not a second PCNT filter.
 
-After the device qtests, validate the same firmware on a real SuperMini and in QEMU.
-Use the logic analyzer for PWM period/coarse duty and tach pulse timing; resolving an
-individual 10-bit duty step at 25 kHz requires sample spacing below one 39.1 ns duty
-quantum, so the 24 MHz capture setup is not sufficient for that particular acceptance.
+**Order is intentional:** complete LEDC patch application/build/qtests before starting
+the PCNT model. The next engineer should begin with the exact run and head SHA in
+[progress.md](progress.md), then implement PCNT and GPIO input routing as separate
+testable layers.
+
+After those digital peripherals pass, validate the same firmware on a real SuperMini
+and in QEMU. Use the existing logic analyzer for PWM period/coarse duty and tach
+timing; at 25 kHz a 10-bit duty step is about 39.1 ns, below the 41.7 ns sample
+spacing of a 24 MHz capture, so that capture cannot reliably resolve every duty count.
