@@ -21,7 +21,8 @@ patched tree, `tests/qtest/`:
 | `esp32s3-brownout-test` | The supply, the brown-out detector, power cuts |
 | `esp32s3-phy-test` | What Wi-Fi start-up polls (calibrations, the MAC's reset), the temperature sensor and ADC conversions; legal LEDC timer divider/resolution readback |
 | `esp32s3-wifi-test` | The Wi-Fi MAC and access point: a beacon received, the receive registers ESP-IDF follows, a reload, a probe answered, nothing off channel; malformed input: transmit lengths from 0 to 4095, an SSID element too long for its frame, a frame larger than the guest's buffer, short data frames |
-| `esp32s3-ledc-test` | Four low-speed PWM channels routed through the GPIO matrix; 25 kHz / 10-bit timing, independent duty edges, inversion, timer count and pause behavior |\n| `esp32s3-rmt-test` | The RMT's transmit side: an LED's three bytes sent and read back, the threshold and end interrupts on a wrapping transmission |
+| `esp32s3-ledc-test` | Four low-speed PWM channels routed through the GPIO matrix; 25 kHz / 10-bit timing, independent duty edges, inversion, timer count and pause behavior |
+| `esp32s3-rmt-test` | The RMT's transmit side: an LED's three bytes sent and read back, the threshold and end interrupts on a wrapping transmission |
 | `esp32s3-mmu-test` | One flash page at two virtual pages: unmapping one leaves the other readable |
 | `esp32s3-sdr-test` | The dump engine: tuning by the analog I2C master and the hop register, a tone at each rate (its level, its offset, not its image), noise and the gain field, which bank and lanes a capture writes, an AM/Manchester burst read back bit by bit |
 | `esp32s3-i2spi-test` | An I2SPI chain and ICM-45686s: identity reads, sensor power, one-hot arming, the strobe and software chip selects, malformed frames, an empty cable, a mis-flashed node, a two-select fight seen; the FIFO's packets |
@@ -38,7 +39,9 @@ for t in esp32s3-intmatrix-test esp32s3-gpio-test esp32s3-gpspi-test esp32s3-spi
 done
 ```
 
-The LEDC model currently covers low-speed timers/channels and integer duty output; high-speed mode, fade sequencing and fractional-duty dithering remain out of scope.\n\nThe device models also run clean under AddressSanitizer and UBSan: configure a second build
+The LEDC model currently covers low-speed timers/channels and integer duty output; high-speed mode, fade sequencing and fractional-duty dithering remain out of scope.
+
+The device models also run clean under AddressSanitizer and UBSan: configure a second build
 with `--enable-asan --enable-ubsan` and run the same tests with
 `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1`. Do this
 for a change to anything that parses what the guest or the network gives it.
