@@ -19,8 +19,9 @@ patched tree, `tests/qtest/`:
 | `esp32s3-sx1262-test` | Two QEMUs' radios on one air |
 | `esp32s3-usb-serial-jtag-test` | USB Serial/JTAG with and without a host; IN_EMPTY while the FIFO is empty |
 | `esp32s3-brownout-test` | The supply, the brown-out detector, power cuts |
-| `esp32s3-phy-test` | What Wi-Fi start-up polls (calibrations, the MAC's reset), the temperature sensor, ADC conversions; LEDC's registers |
+| `esp32s3-phy-test` | What Wi-Fi start-up polls (calibrations, the MAC's reset), the temperature sensor and ADC conversions; legal LEDC timer divider/resolution readback |
 | `esp32s3-wifi-test` | The Wi-Fi MAC and access point: a beacon received, the receive registers ESP-IDF follows, a reload, a probe answered, nothing off channel; malformed input: transmit lengths from 0 to 4095, an SSID element too long for its frame, a frame larger than the guest's buffer, short data frames |
+| `esp32s3-ledc-test` | Four low-speed PWM channels routed through the GPIO matrix; 25 kHz / 10-bit timing, independent duty edges, inversion, timer count and pause behavior |
 | `esp32s3-rmt-test` | The RMT's transmit side: an LED's three bytes sent and read back, the threshold and end interrupts on a wrapping transmission |
 | `esp32s3-mmu-test` | One flash page at two virtual pages: unmapping one leaves the other readable |
 | `esp32s3-sdr-test` | The dump engine: tuning by the analog I2C master and the hop register, a tone at each rate (its level, its offset, not its image), noise and the gain field, which bank and lanes a capture writes, an AM/Manchester burst read back bit by bit |
@@ -32,11 +33,13 @@ cd ~/esp-qemu/build
 for t in esp32s3-intmatrix-test esp32s3-gpio-test esp32s3-gpspi-test esp32s3-spi-devices-test \
          esp32s3-i2c-test esp32s3-i2c-devices-test esp32s3-sx1262-test \
          esp32s3-usb-serial-jtag-test esp32s3-brownout-test esp32s3-phy-test \
-         esp32s3-lcd-cam-test esp32s3-wifi-test esp32s3-rmt-test esp32s3-mmu-test esp32s3-sdr-test \
+         esp32s3-lcd-cam-test esp32s3-wifi-test esp32s3-rmt-test esp32s3-ledc-test esp32s3-mmu-test esp32s3-sdr-test \
          esp32s3-i2spi-test; do
   ninja tests/qtest/$t && QTEST_QEMU_BINARY=./qemu-system-xtensa ./tests/qtest/$t
 done
 ```
+
+The LEDC model currently covers low-speed timers/channels and integer duty output; high-speed mode, fade sequencing and fractional-duty dithering remain out of scope.
 
 The device models also run clean under AddressSanitizer and UBSan: configure a second build
 with `--enable-asan --enable-ubsan` and run the same tests with

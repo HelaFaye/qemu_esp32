@@ -55,7 +55,61 @@ git -C "$DIR" fetch -q --depth 1 origin "$COMMIT"
 # Work detached at the pinned base. Do not use checkout -B: that can move an
 # existing caller-owned branch named "patched" on every build.
 git -C "$DIR" checkout -q --detach "$COMMIT"
-git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$HERE"/*.patch
+
+# Apply the series one commit at a time so CI identifies the exact failing patch.
+# The LEDC patch's esp32s3.c section is applied with exact byte-context matching:
+# git apply rejects that section despite identical indexed/worktree preimages.
+for PATCH in "$HERE"/*.patch; do
+    PATCH_NAME=${PATCH##*/}
+    case "$PATCH_NAME" in
+        0031-esp32s3-LEDC-low-speed-timers-and-PWM-waveforms.patch)
+            TMP_PATCH_DIR=$(mktemp -d)
+            trap 'rm -rf "$TMP_PATCH_DIR"' EXIT
+            python3 "$HERE/apply_exact_file_hunks.py" extract \
+                "$PATCH" hw/xtensa/esp32s3.c \
+                "$TMP_PATCH_DIR/other-files.patch" "$TMP_PATCH_DIR/esp32s3.c.diff"
+            git -C "$DIR" -c user.name=build -c user.email=build@localhost \
+                am -q "$TMP_PATCH_DIR/other-files.patch"
+            python3 "$HERE/apply_exact_file_hunks.py" apply \
+                "$TMP_PATCH_DIR/esp32s3.c.diff" "$DIR/hw/xtensa/esp32s3.c"
+            git -C "$DIR" add -- hw/xtensa/esp32s3.c
+            git -C "$DIR" -c user.name=build -c user.email=build@localhost \
+                commit -q -m "esp32s3: integrate LEDC peripheral"
+            rm -rf "$TMP_PATCH_DIR"
+            trap - EXIT
+            ;;
+        *)
+            if ! git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$PATCH"; then
+                echo "error: failed applying $PATCH_NAME" >&2
+                git -C "$DIR" status --short >&2
+                exit 1
+            fi
+            ;;
+    esac
+
+    if grep -q '^diff --git a/hw/xtensa/esp32s3.c ' "$PATCH"; then
+        EXPECTED=$(awk '
+            /^diff --git a\/hw\/xtensa\/esp32s3.c / { in_file=1; next }
+            in_file && /^diff --git / { exit }
+            in_file && /^index / {
+                sub(/^index /, "")
+                split($0, fields, " ")
+                split(fields[1], hashes, "\\.\\.")
+                print hashes[2]
+                exit
+            }
+        ' "$PATCH")
+        ACTUAL=$(git -C "$DIR" hash-object hw/xtensa/esp32s3.c)
+        printf 'SoC patch %s: expected blob prefix %s, actual %s\\n' "$PATCH_NAME" "$EXPECTED" "$ACTUAL"
+        case "$ACTUAL" in
+            "$EXPECTED"*) ;;
+            *)
+                echo "error: SoC source differs from patch $PATCH_NAME output blob" >&2
+                exit 1
+                ;;
+        esac
+    fi
+done
 
 OPTS="--target-list=xtensa-softmmu --disable-werror --without-default-features --disable-docs"
 OPTS="$OPTS --enable-gcrypt --enable-slirp --enable-pixman"

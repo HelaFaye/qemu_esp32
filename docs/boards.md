@@ -14,7 +14,7 @@ Python, on the command line, or read from a KiCad design.
 | USB Serial/JTAG | The CDC serial side; start-of-frame packets while plugged in (what HWCDC checks) |
 | RTC_CNTL | Its interrupts and brown-out detector, with the supply a run-time setting |
 | LCD_CAM | Its LCD side: 8080 parallel displays (bus `lcd`), data by GDMA, CS and D/C through the matrix |
-| LEDC | Its registers keep what's written; no waveform on the pins |
+| LEDC | Low-speed mode: four timers and eight channels, global APB/XTAL clock selection, timer count readback, duty/HPOINT latching, and PWM waveforms routed through GPIO-matrix signals 73–80 |
 | Wi-Fi | Start-up completes (the PHY's calibrations, the MAC's reset). With an access point (`boot(..., wifi=True)`, or `-nic user,model=esp32_wifi`) frames move: a scan finds its networks, a station connects to the open one, gets an address by DHCP and reaches the host (10.0.2.2) over QEMU's network. Without one, a scan finds nothing |
 | SAR ADC | Conversions finish, reading mid-scale whatever the pin (no per-channel model yet) |
 | (Espressif's) | CPUs, flash, PSRAM (`-m`), UART, GDMA, crypto, timers, SDMMC, TWAI, RGB framebuffer |
@@ -29,8 +29,7 @@ Python, on the command line, or read from a KiCad design.
 | Radio | `sx1262` `sx1261` `sx1268` (LoRa between QEMUs, [`radio/`](../radio/README.md)); Bluetooth through [`bluetooth/`](../bluetooth/README.md) |
 | Board-level | `power-domain` (parts on a switched supply), `bus-noise` (errors on wires), `pin-glitch` (pulses on an input) |
 
-Not yet: LCD_CAM's RGB mode and camera, the ADC's inputs (a voltage per pin), LEDC's
-waveforms (a PWM backlight is always lit), RMT, WPA2 networks and Wi-Fi's own access point mode (the board as the AP), its Bluetooth controller, SX127x radios, and the classic ESP32's and C3's peripherals beyond
+Not yet: LCD_CAM's RGB mode and camera, the ADC's inputs (a voltage per pin), LEDC high-speed mode, hardware fades and fractional-duty dithering, PCNT, WPA2 networks and Wi-Fi's own access point mode (the board as the AP), its Bluetooth controller, SX127x radios, and the classic ESP32's and C3's peripherals beyond
 Espressif's. Each device's properties and lines: the
 [device reference](../patches/espressif-qemu/README.md).
 

@@ -1,0 +1,774 @@
+From 4f64190000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OpenAI <noreply@openai.com>
+Date: Mon, 30 Nov 2026 17:00:00 +0000
+Subject: [PATCH 31/31] esp32s3: model low-speed LEDC timers and GPIO waveforms
+
+Replace patch 0018's LEDC register-only storage with a low-speed LEDC device.
+Model the four low-speed timers and eight channels, global APB/XTAL clock selection,
+Q8 divider timing, timer counter readback, duty latching and PWM edges on the
+GPIO matrix's LEDC_LS_SIG_OUT0..7 signals.
+
+The implementation uses QEMU virtual time and schedules only output
+transitions, not every timer tick. It covers the V1 fan controller's four
+independent APB-clocked 25 kHz / 10-bit channels. High-speed mode, hardware
+fade sequencing and fractional-duty dithering are not modeled.
+
+The qtest routes four outputs through the S3 GPIO matrix, checks independent
+25 kHz duty windows, timer count readback, output inversion and pause behavior.
+
+Signed-off-by: OpenAI <noreply@openai.com>
+---
+ hw/misc/esp32s3_ledc.c          | 478 ++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build             | 1 +
+ hw/xtensa/esp32s3.c             | 26 +++++++++++++++-----------
+ include/hw/misc/esp32s3_ledc.h  | 14 ++++++++++++++
+ tests/qtest/esp32s3-ledc-test.c | 134 ++++++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build         | 2 +-
+ tests/qtest/esp32s3-phy-test.c  | 6 ++++--
+ 7 files changed, 647 insertions(+), 14 deletions(-)
+diff --git a/hw/misc/esp32s3_ledc.c b/hw/misc/esp32s3_ledc.c
+new file mode 100644
+index 0000000..4db0910
+--- /dev/null
++++ b/hw/misc/esp32s3_ledc.c
+@@ -0,0 +1,478 @@
++/*
++ * ESP32-S3 LEDC low-speed PWM peripheral
++ *
++ * The S3 has four low-speed timers and eight low-speed channels. Timer
++ * frequency is source_clock * 256 / (divider * 2^duty_resolution); the
++ * divider is an unsigned Q8 value. Channel duty is stored in Q4 format.
++ *
++ * The model schedules only output transitions against virtual time. The
++ * GPIO matrix receives LEDC_LS_SIG_OUT0..7 on signals 73..80.
++ *
++ * This initial model covers low-speed timers/channels, the global APB and XTAL clock sources,
++ * pause/reset, counter readback and integer duty output. High-speed
++ * mode, hardware fade sequencing and fractional-duty dithering are not
++ * modeled.
++ *
++ * Copyright (c) 2026
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/sysbus.h"
++#include "hw/irq.h"
++#include "qapi/error.h"
++#include "qemu/timer.h"
++#include "hw/misc/esp32s3_ledc.h"
++
++#define LEDC_TIMER_COUNT       4
++#define LEDC_CHANNEL_COUNT     8
++#define LEDC_REG_SIZE          0x200
++
++#define LEDC_CHANNEL_CONF0(ch) (0x000 + (ch) * 0x14)
++#define LEDC_CHANNEL_HPOINT(ch) (0x004 + (ch) * 0x14)
++#define LEDC_CHANNEL_DUTY(ch)  (0x008 + (ch) * 0x14)
++#define LEDC_CHANNEL_CONF1(ch) (0x00c + (ch) * 0x14)
++#define LEDC_CHANNEL_DUTY_R(ch) (0x010 + (ch) * 0x14)
++
++#define LEDC_TIMER_CONF(t)     (0x0a0 + (t) * 8)
++#define LEDC_TIMER_VALUE(t)    (0x0a4 + (t) * 8)
++
++#define CH_PARA_UP             BIT(4)
++#define CH_IDLE_LEVEL          BIT(3)
++#define CH_SIG_OUT_ENABLE      BIT(2)
++#define CH_TIMER_SELECT        0x3
++#define CH_HPOINT_MASK         0x3fff
++#define CH_DUTY_MASK           0x7ffff
++#define CH_DUTY_START          BIT(31)
++
++#define TIMER_PARA_UP          BIT(25)
++#define TIMER_RESET            BIT(23)
++#define TIMER_PAUSE            BIT(22)
++#define TIMER_DIVIDER_MASK     0x3ffff
++#define TIMER_RESOLUTION_MASK  0xf
++
++#define LEDC_APB_CLOCK_HZ      80000000ULL
++#define LEDC_XTAL_CLOCK_HZ     40000000ULL
++#define LEDC_APB_CLK_SEL_MASK  0x3
++#define LEDC_DIV_FRACTION      256ULL
++#define NS_PER_SECOND          1000000000ULL
++
++typedef struct ESP32S3LEDCChannel {
++    uint32_t conf0;
++    uint32_t conf0_active;
++    uint32_t hpoint;
++    uint32_t hpoint_active;
++    uint32_t duty_reg;
++    uint32_t duty_active;
++    uint32_t conf1;
++    bool duty_start_pending;
++    int output_level;
++    QEMUTimer timer;
++} ESP32S3LEDCChannel;
++
++struct ESP32S3LEDCState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq sig_out[LEDC_CHANNEL_COUNT];
++    uint32_t timer_conf_reg[LEDC_TIMER_COUNT];
++    uint32_t timer_conf_active[LEDC_TIMER_COUNT];
++    uint64_t timer_epoch_ns[LEDC_TIMER_COUNT];
++    uint64_t timer_counter_base[LEDC_TIMER_COUNT];
++    ESP32S3LEDCChannel channel[LEDC_CHANNEL_COUNT];
++    uint32_t global_conf;
++};
++
++static uint64_t ledc_clock_hz(ESP32S3LEDCState *s)
++{
++    switch (s->global_conf & LEDC_APB_CLK_SEL_MASK) {
++    case 1: /* LEDC_SLOW_CLK_APB */
++        return LEDC_APB_CLOCK_HZ;
++    case 3: /* LEDC_SLOW_CLK_XTAL */
++        return LEDC_XTAL_CLOCK_HZ;
++    default: /* Unconfigured clock source (or unsupported RC_FAST selection). */
++        return 0;
++    }
++}
++
++static uint32_t ledc_divider(ESP32S3LEDCState *s, unsigned timer)
++{
++    return (s->timer_conf_active[timer] >> 4) & TIMER_DIVIDER_MASK;
++}
++
++static uint32_t ledc_resolution(ESP32S3LEDCState *s, unsigned timer)
++{
++    return s->timer_conf_active[timer] & TIMER_RESOLUTION_MASK;
++}
++
++static uint32_t ledc_timer_count(ESP32S3LEDCState *s, unsigned timer,
++                                 uint64_t now, uint64_t *fraction)
++{
++    uint32_t divider = ledc_divider(s, timer);
++    uint32_t resolution = ledc_resolution(s, timer);
++    uint64_t source = ledc_clock_hz(s);
++    uint64_t period;
++    uint64_t denominator;
++    __uint128_t numerator;
++    __uint128_t whole;
++
++    if (!divider || !resolution || !source ||
++        (s->timer_conf_active[timer] & TIMER_RESET)) {
++        if (fraction) {
++            *fraction = 0;
++        }
++        return 0;
++    }
++
++    period = 1ULL << resolution;
++    if (s->timer_conf_active[timer] & TIMER_PAUSE) {
++        if (fraction) {
++            *fraction = 0;
++        }
++        return (uint32_t)(s->timer_counter_base[timer] % period);
++    }
++    denominator = (uint64_t)divider * NS_PER_SECOND;
++    numerator = (__uint128_t)(now - s->timer_epoch_ns[timer]) *
++                source * LEDC_DIV_FRACTION;
++    whole = numerator / denominator;
++    if (fraction) {
++        *fraction = (uint64_t)(numerator % denominator);
++    }
++    return (uint32_t)((s->timer_counter_base[timer] +
++                       (uint64_t)whole) % period);
++}
++
++static uint64_t ledc_ns_for_ticks(ESP32S3LEDCState *s, unsigned timer,
++                                  uint32_t ticks, uint64_t fraction)
++{
++    uint64_t divider = ledc_divider(s, timer);
++    uint64_t source = ledc_clock_hz(s);
++    uint64_t denominator = divider * NS_PER_SECOND;
++    uint64_t rate = source * LEDC_DIV_FRACTION;
++    __uint128_t required;
++    __uint128_t result;
++
++    if (!divider || !source) {
++        return 0;
++    }
++    required = (__uint128_t)ticks * denominator;
++    if (required > fraction) {
++        required -= fraction;
++    } else {
++        required = 1;
++    }
++    result = (required + rate - 1) / rate;
++    return result > UINT64_MAX ? UINT64_MAX : (uint64_t)result;
++}
++
++static void ledc_set_output(ESP32S3LEDCState *s, unsigned channel, int level)
++{
++    ESP32S3LEDCChannel *ch = &s->channel[channel];
++    level = !!level;
++    if (ch->output_level != level) {
++        ch->output_level = level;
++        qemu_set_irq(s->sig_out[channel], level);
++    }
++}
++
++static void ledc_update_channel(ESP32S3LEDCState *s, unsigned channel)
++{
++    ESP32S3LEDCChannel *ch = &s->channel[channel];
++    unsigned timer = ch->conf0_active & CH_TIMER_SELECT;
++    uint32_t resolution = ledc_resolution(s, timer);
++    uint32_t period;
++    uint32_t duty;
++    uint32_t count;
++    uint32_t hpoint;
++    uint32_t position;
++    uint64_t fraction = 0;
++    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint64_t delta_ns;
++    uint32_t delta_ticks;
++    int level;
++
++    timer_del(&ch->timer);
++    if (!(ch->conf0_active & CH_SIG_OUT_ENABLE)) {
++        ledc_set_output(s, channel, !!(ch->conf0_active & CH_IDLE_LEVEL));
++        return;
++    }
++    if (!ledc_divider(s, timer) || !ledc_clock_hz(s) || resolution == 0 ||
++        (s->timer_conf_active[timer] & TIMER_RESET)) {
++        ledc_set_output(s, channel, !!(ch->conf0_active & CH_IDLE_LEVEL));
++        return;
++    }
++
++    period = 1U << resolution;
++    duty = (ch->duty_active & CH_DUTY_MASK) >> 4;
++    duty = MIN(duty, period);
++    hpoint = (ch->hpoint_active & CH_HPOINT_MASK) % period;
++    count = ledc_timer_count(s, timer, now, &fraction);
++    position = (count + period - hpoint) % period;
++
++    if (duty == 0) {
++        level = 0;
++    } else if (duty >= period) {
++        level = 1;
++    } else {
++        level = position < duty;
++    }
++    ledc_set_output(s, channel, level);
++
++    /* A paused timer freezes both its count and the pin's current level. */
++    if ((s->timer_conf_active[timer] & TIMER_PAUSE) ||
++        duty == 0 || duty >= period) {
++        return;
++    }
++
++    delta_ticks = position < duty ? duty - position : period - position;
++    if (delta_ticks == 0) {
++        delta_ticks = period;
++    }
++    delta_ns = ledc_ns_for_ticks(s, timer, delta_ticks, fraction);
++    timer_mod(&ch->timer, now + MAX(delta_ns, 1));
++}
++
++#define LEDC_CHANNEL_TIMER_CB(n) \
++    static void ledc_channel_timer##n(void *opaque) \
++    { \
++        ledc_update_channel(ESP32S3_LEDC(opaque), n); \
++    }
++LEDC_CHANNEL_TIMER_CB(0)
++LEDC_CHANNEL_TIMER_CB(1)
++LEDC_CHANNEL_TIMER_CB(2)
++LEDC_CHANNEL_TIMER_CB(3)
++LEDC_CHANNEL_TIMER_CB(4)
++LEDC_CHANNEL_TIMER_CB(5)
++LEDC_CHANNEL_TIMER_CB(6)
++LEDC_CHANNEL_TIMER_CB(7)
++
++static void (*const ledc_channel_timer_cb[LEDC_CHANNEL_COUNT])(void *) = {
++    ledc_channel_timer0, ledc_channel_timer1,
++    ledc_channel_timer2, ledc_channel_timer3,
++    ledc_channel_timer4, ledc_channel_timer5,
++    ledc_channel_timer6, ledc_channel_timer7,
++};
++
++static void ledc_update_timer_channels(ESP32S3LEDCState *s, unsigned timer)
++{
++    for (unsigned ch = 0; ch < LEDC_CHANNEL_COUNT; ch++) {
++        if ((s->channel[ch].conf0_active & CH_TIMER_SELECT) == timer) {
++            ledc_update_channel(s, ch);
++        }
++    }
++}
++
++static uint64_t esp32s3_ledc_read(void *opaque, hwaddr addr, unsigned size)
++{
++    ESP32S3LEDCState *s = ESP32S3_LEDC(opaque);
++    (void)size;
++
++    if (addr < 0xa0) {
++        unsigned ch = addr / 0x14;
++        unsigned offset = addr % 0x14;
++        if (ch >= LEDC_CHANNEL_COUNT) {
++            return 0;
++        }
++        switch (offset) {
++        case 0x00:
++            return s->channel[ch].conf0;
++        case 0x04:
++            return s->channel[ch].hpoint;
++        case 0x08:
++            return s->channel[ch].duty_reg;
++        case 0x0c:
++            return s->channel[ch].conf1;
++        case 0x10:
++            return s->channel[ch].duty_active;
++        default:
++            return 0;
++        }
++    }
++
++    if (addr >= 0xa0 && addr < 0xc0) {
++        unsigned timer = (addr - 0xa0) / 8;
++        unsigned offset = (addr - 0xa0) % 8;
++        if (timer >= LEDC_TIMER_COUNT) {
++            return 0;
++        }
++        if (offset == 0) {
++            return s->timer_conf_reg[timer];
++        }
++        if (offset == 4) {
++            uint32_t resolution = ledc_resolution(s, timer);
++            return resolution ? ledc_timer_count(s, timer,
++                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), NULL) : 0;
++        }
++    }
++
++    if (addr == 0x0d0) {
++        return s->global_conf;
++    }
++    if (addr == 0x0fc) {
++        return 0x19040200;
++    }
++    return 0;
++}
++
++static void esp32s3_ledc_write(void *opaque, hwaddr addr,
++                               uint64_t value, unsigned size)
++{
++    ESP32S3LEDCState *s = ESP32S3_LEDC(opaque);
++    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    (void)size;
++
++    if (addr < 0xa0) {
++        unsigned ch = addr / 0x14;
++        unsigned offset = addr % 0x14;
++        if (ch >= LEDC_CHANNEL_COUNT) {
++            return;
++        }
++        switch (offset) {
++        case 0x00:
++            s->channel[ch].conf0 = value & ~CH_PARA_UP;
++            if (value & CH_PARA_UP) {
++                /* LOW_SPEED_UPDATE atomically latches the channel shadow. */
++                s->channel[ch].conf0_active = s->channel[ch].conf0;
++                s->channel[ch].hpoint_active = s->channel[ch].hpoint;
++                if (s->channel[ch].duty_start_pending) {
++                    s->channel[ch].duty_active = s->channel[ch].duty_reg;
++                    s->channel[ch].duty_start_pending = false;
++                }
++                ledc_update_channel(s, ch);
++            }
++            break;
++        case 0x04:
++            s->channel[ch].hpoint = value & CH_HPOINT_MASK;
++            break;
++        case 0x08:
++            s->channel[ch].duty_reg = value & CH_DUTY_MASK;
++            break;
++        case 0x0c:
++            s->channel[ch].conf1 = value & ~CH_DUTY_START;
++            if (value & CH_DUTY_START) {
++                s->channel[ch].duty_start_pending = true;
++            }
++            break;
++        default:
++            break;
++        }
++        return;
++    }
++
++    if (addr >= 0xa0 && addr < 0xc0) {
++        unsigned timer = (addr - 0xa0) / 8;
++        unsigned offset = (addr - 0xa0) % 8;
++        if (timer >= LEDC_TIMER_COUNT || offset != 0) {
++            return;
++        }
++        uint32_t old_conf = s->timer_conf_active[timer];
++        uint32_t old_div = old_conf & (TIMER_DIVIDER_MASK << 4);
++        uint32_t old_res = old_conf & TIMER_RESOLUTION_MASK;
++        uint32_t old_count = old_div && old_res ?
++            ledc_timer_count(s, timer, now, NULL) : 0;
++        /* TIMER_RST is a self-clearing pulse. Do not retain it in the
++         * register readback or in the active timer configuration. */
++        uint32_t new_conf = value & ~(TIMER_PARA_UP | TIMER_RESET);
++        s->timer_conf_reg[timer] = new_conf;
++        uint32_t active_conf = old_conf & ~(TIMER_RESET | TIMER_PAUSE);
++
++        /* PAUSE takes effect without the parameter-update strobe. */
++        active_conf |= new_conf & TIMER_PAUSE;
++        if (value & TIMER_PARA_UP) {
++            active_conf = new_conf;
++        }
++        s->timer_conf_active[timer] = active_conf;
++        s->timer_counter_base[timer] =
++            (value & TIMER_RESET) ? 0 : old_count;
++        s->timer_epoch_ns[timer] = now;
++        ledc_update_timer_channels(s, timer);
++        return;
++    }
++
++    if (addr == 0x0d0) {
++        uint32_t new_conf = value & (BIT(31) | LEDC_APB_CLK_SEL_MASK);
++        for (unsigned timer = 0; timer < LEDC_TIMER_COUNT; timer++) {
++            s->timer_counter_base[timer] =
++                ledc_timer_count(s, timer, now, NULL);
++            s->timer_epoch_ns[timer] = now;
++        }
++        s->global_conf = new_conf;
++        for (unsigned timer = 0; timer < LEDC_TIMER_COUNT; timer++) {
++            ledc_update_timer_channels(s, timer);
++        }
++    }
++}
++
++static const MemoryRegionOps esp32s3_ledc_ops = {
++    .read = esp32s3_ledc_read,
++    .write = esp32s3_ledc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void esp32s3_ledc_reset(DeviceState *dev)
++{
++    ESP32S3LEDCState *s = ESP32S3_LEDC(dev);
++    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    memset(s->timer_conf_reg, 0, sizeof(s->timer_conf_reg));
++    memset(s->timer_conf_active, 0, sizeof(s->timer_conf_active));
++    memset(s->timer_counter_base, 0, sizeof(s->timer_counter_base));
++    s->global_conf = 0;
++    for (unsigned timer = 0; timer < LEDC_TIMER_COUNT; timer++) {
++        s->timer_conf_reg[timer] = TIMER_RESET;
++        s->timer_conf_active[timer] = TIMER_RESET;
++        s->timer_epoch_ns[timer] = now;
++    }
++    for (unsigned ch = 0; ch < LEDC_CHANNEL_COUNT; ch++) {
++        ESP32S3LEDCChannel *channel = &s->channel[ch];
++        timer_del(&channel->timer);
++        channel->conf0 = 0;
++        channel->conf0_active = 0;
++        channel->hpoint = 0;
++        channel->hpoint_active = 0;
++        channel->duty_reg = 0;
++        channel->duty_active = 0;
++        channel->conf1 = 0;
++        channel->duty_start_pending = false;
++        channel->output_level = 0;
++        qemu_set_irq(s->sig_out[ch], 0);
++    }
++}
++
++static void esp32s3_ledc_init(Object *obj)
++{
++    ESP32S3LEDCState *s = ESP32S3_LEDC(obj);
++    memory_region_init_io(&s->iomem, obj, &esp32s3_ledc_ops, s,
++                          TYPE_ESP32S3_LEDC, LEDC_REG_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    qdev_init_gpio_out_named(DEVICE(s), s->sig_out,
++                             ESP32S3_LEDC_SIG_OUT, LEDC_CHANNEL_COUNT);
++    for (unsigned ch = 0; ch < LEDC_CHANNEL_COUNT; ch++) {
++        timer_init_ns(&s->channel[ch].timer, QEMU_CLOCK_VIRTUAL,
++                      ledc_channel_timer_cb[ch], s);
++    }
++}
++
++static void esp32s3_ledc_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    device_class_set_legacy_reset(dc, esp32s3_ledc_reset);
++}
++
++static const TypeInfo esp32s3_ledc_info = {
++    .name = TYPE_ESP32S3_LEDC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32S3LEDCState),
++    .instance_init = esp32s3_ledc_init,
++    .class_init = esp32s3_ledc_class_init,
++};
++
++static void esp32s3_ledc_register_types(void)
++{
++    type_register_static(&esp32s3_ledc_info);
++}
++
++type_init(esp32s3_ledc_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index e46019c..2c1b701 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -268,6 +268,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+   'esp32s3_rtc_cntl.c',
+   'esp32s3_rng.c',
+   'esp32s3_rmt.c',
+   'esp32s3_sdr.c',
++  'esp32s3_ledc.c',
+   'esp32s3_pms.c',
+   'esp_hmac.c',
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 7b96e2f..b3a25ec 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -31,2 +31,3 @@
+ #include "hw/misc/esp32s3_rtc_cntl.h"
++#include "hw/misc/esp32s3_ledc.h"
+ #include "hw/xtensa/esp32s3_intc.h"
+@@ -136,3 +137,4 @@ typedef struct Esp32s3SocState {
+     ESP32S3RmtState rmt;                /* RMT: the transmit side */
+     ESP32S3SdrState sdr;                /* The radio's dump engine: raw I/Q */
++    ESP32S3LEDCState ledc;
+     Esp32S3TWAIState twai;
+@@ -646,9 +648,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+ #define ESP32S3_MAC_BLOCK_START        0x60033000
+ #define ESP32S3_MAC_BLOCK_WORDS        2048
+-/* LEDC (PWM): kept, so its drivers read back their timers' dividers and resolutions (a
+- * frequency read divides by them); no waveform reaches the pins yet */
+-#define ESP32S3_LEDC_BLOCK_START       0x60019000
+-#define ESP32S3_LEDC_BLOCK_WORDS       64
+ static uint32_t esp32s3_ana_block[ESP32S3_ANA_BLOCK_WORDS + ESP32S3_SENS_BLOCK_WORDS +
+-                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS +
+-                                  ESP32S3_LEDC_BLOCK_WORDS];
++                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS];
+@@ -687,7 +684,2 @@ static bool esp32s3_ana_word(hwaddr a, unsigned *i)
+-    if (a >= ESP32S3_LEDC_BLOCK_START && a < ESP32S3_LEDC_BLOCK_START + 4 * ESP32S3_LEDC_BLOCK_WORDS) {
+-        *i = ESP32S3_ANA_BLOCK_WORDS + ESP32S3_SENS_BLOCK_WORDS + ESP32S3_BB_BLOCK_WORDS +
+-             ESP32S3_MAC_BLOCK_WORDS + (a - ESP32S3_LEDC_BLOCK_START) / 4;
+-        return true;
+-    }
+     return false;
+ }
+@@ -916,3 +908,4 @@ static void esp32s3_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
+     object_initialize_child(OBJECT(ss), "rmt", &ss->rmt, TYPE_ESP32S3_RMT);
+     object_initialize_child(OBJECT(ss), "sdr", &ss->sdr, TYPE_ESP32S3_SDR);
++    object_initialize_child(OBJECT(ss), "ledc", &ss->ledc, TYPE_ESP32S3_LEDC);
+@@ -1060,5 +1053,16 @@ static void esp32s3_machine_init(MachineState *machine)
+         sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 0,
+                            qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
+     }
++
++    /* Four low-speed timers and eight channels feed the GPIO matrix. */
++    {
++        sysbus_realize(SYS_BUS_DEVICE(&ss->ledc), &error_fatal);
++        MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->ledc), 0);
++        memory_region_add_subregion_overlap(sys_mem, 0x60019000, mr, 0);
++        for (int ch = 0; ch < 8; ch++) {
++            qdev_connect_gpio_out_named(DEVICE(&ss->ledc), ESP32S3_LEDC_SIG_OUT, ch,
++                qdev_get_gpio_in_named(DEVICE(&ss->gpio), ESP32S3_GPIO_SIG_OUT, 73 + ch));
++        }
++    }
+ 
+     {
+diff --git a/include/hw/misc/esp32s3_ledc.h b/include/hw/misc/esp32s3_ledc.h
+new file mode 100644
+index 0000000..97a4e200
+--- /dev/null
++++ b/include/hw/misc/esp32s3_ledc.h
+@@ -0,0 +1,14 @@
++/*
++ * ESP32-S3 LEDC peripheral
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32S3_LEDC "esp32s3.ledc"
++OBJECT_DECLARE_SIMPLE_TYPE(ESP32S3LEDCState, ESP32S3_LEDC)
++
++#define ESP32S3_LEDC_SIG_OUT "sig-out"
++#define ESP32S3_LEDC_SIGNAL_COUNT 8
+diff --git a/tests/qtest/esp32s3-ledc-test.c b/tests/qtest/esp32s3-ledc-test.c
+new file mode 100644
+index 0000000..cc013250
+--- /dev/null
++++ b/tests/qtest/esp32s3-ledc-test.c
+@@ -0,0 +1,134 @@
++/*
++ * QTest for ESP32-S3 low-speed LEDC PWM outputs.
++ *
++ * Copyright (c) 2026
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "libqtest.h"
++
++#define LEDC_BASE       0x60019000
++#define TIMER_CONF(n)   (LEDC_BASE + 0x0a0 + (n) * 8)
++#define TIMER_VALUE(n)  (LEDC_BASE + 0x0a4 + (n) * 8)
++#define CH_CONF0(n)     (LEDC_BASE + (n) * 0x14)
++#define CH_HPOINT(n)    (LEDC_BASE + 0x04 + (n) * 0x14)
++#define CH_DUTY(n)      (LEDC_BASE + 0x08 + (n) * 0x14)
++#define CH_CONF1(n)     (LEDC_BASE + 0x0c + (n) * 0x14)
++
++#define GPIO_BASE       0x60004000
++#define IO_MUX_BASE     0x60009000
++#define GPIO_IN         (GPIO_BASE + 0x03c)
++#define OUT_SEL(pin)    (GPIO_BASE + 0x554 + 4 * (pin))
++#define IOMUX(pin)      (IO_MUX_BASE + 0x04 + 4 * (pin))
++#define FUN_IE          BIT(9)
++#define OUT_INV_SEL     BIT(9)
++
++static void set_timer(QTestState *qts, unsigned timer)
++{
++    /* 80 MHz APB / (800 / 256) / 1024 = 25 kHz. */
++    uint32_t conf = (800u << 4) | 10u;
++    qtest_writel(qts, LEDC_BASE + 0x0d0, 1); /* LEDC_SLOW_CLK_APB */
++    qtest_writel(qts, TIMER_CONF(timer), conf | BIT(25) | BIT(23));
++    g_assert_cmphex(qtest_readl(qts, TIMER_CONF(timer)), ==, conf);
++}
++
++static void set_channel(QTestState *qts, unsigned channel, unsigned timer,
++                        unsigned duty_ticks)
++{
++    qtest_writel(qts, CH_HPOINT(channel), 0);
++    qtest_writel(qts, CH_DUTY(channel), duty_ticks << 4);
++    qtest_writel(qts, CH_CONF1(channel), BIT(31)); /* DUTY_START */
++    qtest_writel(qts, CH_CONF0(channel), timer | BIT(2) | BIT(4));
++}
++
++static bool pin_level(QTestState *qts, unsigned pin)
++{
++    return !!(qtest_readl(qts, GPIO_IN) & BIT(pin));
++}
++
++static void route_channel(QTestState *qts, unsigned channel, unsigned pin,
++                          bool invert)
++{
++    qtest_writel(qts, IOMUX(pin), FUN_IE | (2u << 10));
++    qtest_writel(qts, OUT_SEL(pin), 73u + channel |
++                 (invert ? OUT_INV_SEL : 0));
++}
++
++static void test_four_channel_waveforms(void)
++{
++    QTestState *qts = qtest_init("-machine esp32s3");
++
++    for (unsigned ch = 0; ch < 4; ch++) {
++        route_channel(qts, ch, 4 + ch, ch == 2);
++        set_timer(qts, ch);
++    }
++    set_channel(qts, 0, 0, 256);   /* 25 percent */
++    set_channel(qts, 1, 1, 512);   /* 50 percent */
++    set_channel(qts, 2, 2, 768);   /* 75 percent, inverted at GPIO6 */
++    set_channel(qts, 3, 3, 1024);  /* 100 percent */
++
++    qtest_clock_step(qts, 1000);
++    g_assert_true(pin_level(qts, 4));
++    g_assert_true(pin_level(qts, 5));
++    g_assert_false(pin_level(qts, 6)); /* inverted high */
++    g_assert_true(pin_level(qts, 7));
++
++    qtest_clock_step(qts, 9000);   /* 10 us: channel 0 falls */
++    g_assert_false(pin_level(qts, 4));
++    g_assert_true(pin_level(qts, 5));
++    g_assert_false(pin_level(qts, 6));
++    g_assert_true(pin_level(qts, 7));
++
++    qtest_clock_step(qts, 10000);  /* 20 us: channel 1 falls */
++    g_assert_false(pin_level(qts, 5));
++    g_assert_false(pin_level(qts, 6));
++
++    qtest_clock_step(qts, 10000);  /* 30 us: channel 2 falls (inverted: rises) */
++    g_assert_true(pin_level(qts, 6));
++
++    qtest_clock_step(qts, 10000);  /* 40 us: start of next PWM period */
++    g_assert_true(pin_level(qts, 4));
++    g_assert_true(pin_level(qts, 5));
++    g_assert_false(pin_level(qts, 6));
++    g_assert_true(pin_level(qts, 7));
++
++    qtest_clock_step(qts, 20000);
++    g_assert_cmpuint(qtest_readl(qts, TIMER_VALUE(0)), >=, 510);
++    g_assert_cmpuint(qtest_readl(qts, TIMER_VALUE(0)), <=, 514);
++    qtest_quit(qts);
++}
++
++static void test_pause_and_disabled_output(void)
++{
++    QTestState *qts = qtest_init("-machine esp32s3");
++    route_channel(qts, 0, 4, false);
++    set_timer(qts, 0);
++    set_channel(qts, 0, 0, 512);
++
++    qtest_clock_step(qts, 1000);
++    g_assert_true(pin_level(qts, 4));
++
++    /* Pause freezes the current counter phase and output level. */
++    qtest_writel(qts, LEDC_BASE + 0x0d0, 1); /* LEDC_SLOW_CLK_APB */
++    qtest_writel(qts, TIMER_CONF(0), ((800u << 4) | 10u) | BIT(22) | BIT(25));
++    g_assert_true(pin_level(qts, 4));
++    qtest_clock_step(qts, 10000);
++    g_assert_true(pin_level(qts, 4));
++
++    /* Disable the channel output independently of the timer. */
++    qtest_writel(qts, CH_CONF0(0), BIT(4)); /* latch output disabled */
++    g_assert_false(pin_level(qts, 4));
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/esp32s3/ledc/four-channel-waveforms",
++                   test_four_channel_waveforms);
++    qtest_add_func("/esp32s3/ledc/pause-and-disable",
++                   test_pause_and_disabled_output);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index aef1659..1e5c91a 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -275,2 +275,2 @@ qtests_xtensa = \
+-  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-ledc-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
+diff --git a/tests/qtest/esp32s3-phy-test.c b/tests/qtest/esp32s3-phy-test.c
+index 720636e..1d64f29 100644
+--- a/tests/qtest/esp32s3-phy-test.c
++++ b/tests/qtest/esp32s3-phy-test.c
+@@ -17,16 +17,18 @@ static void test_kept(void)
+ {
+     QTestState *qts = qtest_init("-machine esp32s3");
+-    const uint32_t regs[] = { 0x6000E044, 0x60008800 + 0x40, 0x60006144, 0x60033c34,
+-                              0x600190A0 /* LEDC timer 0's divider */ };
++    const uint32_t regs[] = { 0x6000E044, 0x60008800 + 0x40, 0x60006144, 0x60033c34 };
+     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
+         qtest_writel(qts, regs[i], 0x12345678);
+         g_assert_cmphex(qtest_readl(qts, regs[i]), ==, 0x12345678);
+     }
++    /* LEDC masks reserved bits and applies timer parameters on PARA_UP. */
++    qtest_writel(qts, 0x600190A0, 0x0200320A); /* divider 800, resolution 10 */
++    g_assert_cmphex(qtest_readl(qts, 0x600190A0), ==, 0x0000320A);
+     /* The analog I2C master's command word (0x6000E000) isn't a plain register: a write
+      * (bit 24) sets the analog register it addresses, a read command finds that
+      * register's value in bits 23:16, and it's never busy (bit 25) */
+     qtest_writel(qts, 0x6000E000, 0x05000000 | 0x5a << 16 | 3 << 8 | 0x67);
+     qtest_writel(qts, 0x6000E000, 0x04000000 | 3 << 8 | 0x67);
+     g_assert_cmphex(qtest_readl(qts, 0x6000E000), ==, 0x04000000 | 0x5a << 16 | 3 << 8 | 0x67);
+     qtest_quit(qts);
+ }
+-- 
+2.43.0
+
