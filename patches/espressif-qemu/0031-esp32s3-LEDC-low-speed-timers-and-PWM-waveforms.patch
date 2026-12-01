@@ -153,7 +153,8 @@ index 0000000..4db0910
 +    __uint128_t numerator;
 +    __uint128_t whole;
 +
-+    if (!divider || !resolution || !ledc_timer_running(s, timer)) {
++    if (!divider || !resolution ||
++        (s->timer_conf_active[timer] & TIMER_RESET)) {
 +        if (fraction) {
 +            *fraction = 0;
 +        }
@@ -161,7 +162,13 @@ index 0000000..4db0910
 +    }
 +
 +    period = 1ULL << resolution;
-+    denominator = (uint64_t)divider * NS_PER_SECOND;
++    if (s->timer_conf_active[timer] & TIMER_PAUSE) {
++        if (fraction) {
++            *fraction = 0;
++        }
++        return (uint32_t)(s->timer_counter_base[timer] % period);
++    }
+++    denominator = (uint64_t)divider * NS_PER_SECOND;
 +    numerator = (__uint128_t)(now - s->timer_epoch_ns[timer]) *
 +                source * LEDC_DIV_FRACTION;
 +    whole = numerator / denominator;
@@ -387,14 +394,22 @@ index 0000000..4db0910
 +            uint32_t old_conf = s->timer_conf_active[timer];
 +            uint32_t old_div = old_conf & (TIMER_DIVIDER_MASK << 4);
 +            uint32_t old_res = old_conf & TIMER_RESOLUTION_MASK;
-+            uint64_t old_fraction = 0;
 +            uint32_t old_count = old_div && old_res ?
-+                ledc_timer_count(s, timer, now, &old_fraction) : 0;
++                ledc_timer_count(s, timer, now, NULL) : 0;
++            uint32_t new_conf = s->timer_conf_reg[timer];
++            uint32_t active_conf =
++                old_conf & ~(TIMER_RESET | TIMER_PAUSE);
 +
-+            s->timer_conf_active[timer] = s->timer_conf_reg[timer];
++            /* RESET and PAUSE take effect without the parameter-update strobe. */
++            active_conf |= new_conf & (TIMER_RESET | TIMER_PAUSE);
++            if (value & TIMER_PARA_UP) {
++                active_conf = new_conf;
++            }
++            s->timer_conf_active[timer] = active_conf;
 +            s->timer_counter_base[timer] =
-+                (s->timer_conf_active[timer] & TIMER_RESET) ? 0 : old_count;
++                (active_conf & TIMER_RESET) ? 0 : old_count;
 +            s->timer_epoch_ns[timer] = now;
++            ledc_update_timer_channels(s, timer);
 +            ledc_update_timer_channels(s, timer);
 +        }
 +        return;
@@ -421,7 +436,6 @@ index 0000000..4db0910
 +    memset(s->timer_conf_reg, 0, sizeof(s->timer_conf_reg));
 +    memset(s->timer_conf_active, 0, sizeof(s->timer_conf_active));
 +    memset(s->timer_counter_base, 0, sizeof(s->timer_counter_base));
-+    memset(s->channel, 0, sizeof(s->channel));
 +    s->global_conf = 0;
 +    for (unsigned timer = 0; timer < LEDC_TIMER_COUNT; timer++) {
 +        s->timer_conf_reg[timer] = TIMER_RESET;
@@ -429,8 +443,16 @@ index 0000000..4db0910
 +        s->timer_epoch_ns[timer] = now;
 +    }
 +    for (unsigned ch = 0; ch < LEDC_CHANNEL_COUNT; ch++) {
-+        timer_del(&s->channel[ch].timer);
-+        s->channel[ch].output_level = 0;
++        ESP32S3LEDCChannel *channel = &s->channel[ch];
++        timer_del(&channel->timer);
++        channel->conf0 = 0;
++        channel->hpoint = 0;
++        channel->duty_reg = 0;
++        channel->duty_active = 0;
++        channel->conf1 = 0;
++        channel->output_level = 0;
++        qemu_set_irq(s->sig_out[ch], 0);
++    }
 +        qemu_set_irq(s->sig_out[ch], 0);
 +    }
 +}
@@ -535,14 +557,6 @@ index 06e490e..3f01cfa 100644
 +    }
  
      {
-@@ -980,7 +985,6 @@ static void esp32s3_machine_init(MachineState *machine)
--    esp32s3_soc_add_unimp_device(sys_mem, "esp32s3.iomux", DR_REG_IO_MUX_BASE, 0x2000);
--
--    
-+ 
-     esp32s3_machine_init_sd(ss);
- 
-     /* Need MMU initialized prior to ELF loading,
 diff --git a/include/hw/misc/esp32s3_ledc.h b/include/hw/misc/esp32s3_ledc.h
 new file mode 100644
 index 0000000..97a4e200
@@ -638,7 +652,7 @@ index 0000000..cc013250
 +    }
 +    set_channel(qts, 0, 0, 256);   /* 25 percent */
 +    set_channel(qts, 1, 1, 512);   /* 50 percent */
-+    set_channel(qts, 2, 2, 768);   /* 75 percent, inverted at GPIO4? */
++    set_channel(qts, 2, 2, 768);   /* 75 percent, inverted at GPIO6 */
 +    set_channel(qts, 3, 3, 1024);  /* 100 percent */
 +
 +    qtest_clock_step(qts, 1000);
