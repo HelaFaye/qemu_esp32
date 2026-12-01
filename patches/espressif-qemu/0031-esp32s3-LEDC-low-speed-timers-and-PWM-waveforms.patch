@@ -526,16 +526,16 @@ diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
 index 7b96e2f..3f01cfa 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
-@@ -55,2 +55,3 @@
+@@ -31,2 +31,3 @@
  #include "hw/misc/esp32s3_rtc_cntl.h"
 +#include "hw/misc/esp32s3_ledc.h"
  #include "hw/xtensa/esp32s3_intc.h"
-@@ -134,3 +135,4 @@ typedef struct Esp32s3SocState {
+@@ -136,3 +137,4 @@ typedef struct Esp32s3SocState {
      ESP32S3RmtState rmt;                /* RMT: the transmit side */
      ESP32S3SdrState sdr;                /* The radio's dump engine: raw I/Q */
 +    ESP32S3LEDCState ledc;
      Esp32S3TWAIState twai;
-@@ -645,9 +647,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -646,9 +648,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  #define ESP32S3_MAC_BLOCK_START        0x60033000
  #define ESP32S3_MAC_BLOCK_WORDS        2048
 -/* LEDC (PWM): kept, so its drivers read back their timers' dividers and resolutions (a
@@ -546,7 +546,7 @@ index 7b96e2f..3f01cfa 100644
 -                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS +
 -                                  ESP32S3_LEDC_BLOCK_WORDS];
 +                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS];
-@@ -683,7 +680,2 @@ static bool esp32s3_ana_word(hwaddr a, unsigned *i)
+@@ -687,7 +684,2 @@ static bool esp32s3_ana_word(hwaddr a, unsigned *i)
 -    if (a >= ESP32S3_LEDC_BLOCK_START && a < ESP32S3_LEDC_BLOCK_START + 4 * ESP32S3_LEDC_BLOCK_WORDS) {
 -        *i = ESP32S3_ANA_BLOCK_WORDS + ESP32S3_SENS_BLOCK_WORDS + ESP32S3_BB_BLOCK_WORDS +
 -             ESP32S3_MAC_BLOCK_WORDS + (a - ESP32S3_LEDC_BLOCK_START) / 4;
@@ -554,12 +554,12 @@ index 7b96e2f..3f01cfa 100644
 -    }
      return false;
  }
-@@ -916,3 +916,4 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -916,3 +908,4 @@ static void esp32s3_machine_init(MachineState *machine)
      object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
      object_initialize_child(OBJECT(ss), "rmt", &ss->rmt, TYPE_ESP32S3_RMT);
      object_initialize_child(OBJECT(ss), "sdr", &ss->sdr, TYPE_ESP32S3_SDR);
 +    object_initialize_child(OBJECT(ss), "ledc", &ss->ledc, TYPE_ESP32S3_LEDC);
-@@ -1059,5 +1052,16 @@ static void esp32s3_machine_init(MachineState *machine)
+@@ -1060,5 +1053,16 @@ static void esp32s3_machine_init(MachineState *machine)
          sysbus_connect_irq(SYS_BUS_DEVICE(&ss->gpio), 0,
                             qdev_get_gpio_in(intmatrix_dev, ETS_GPIO_INTR_SOURCE));
      }
