@@ -103,9 +103,9 @@ Known scope limits: low-speed mode only; no high-speed mode, RC_FAST clock, hard
 | [Run 46566969619](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566969619), firmware workflow, head `3e8ed3b` | **Failed at QEMU build prerequisite** | The `qemu` job fails during patch application; all firmware test jobs are skipped. No firmware result. |
 | [Run 46566969496](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566969496), legacy examples, head `3e8ed3b` | Passed | Unrelated ESP-IDF 4.1 legacy examples workflow; it does not validate patch 0031. |
 | [Run 46563350172](https://github.com/HelaFaye/qemu_esp32/actions/runs/46563350172), old head `3ce9381` | Failed before QEMU compile/qtests | Python suite: 21 passed, 1 skipped. Patch 0031 did not apply at `hw/xtensa/esp32s3.c:605`; this is a superseded patch revision. |
-| [Run 46564645556](https://github.com/HelaFaye/qemu_esp32/actions/runs/46564645556), code checkpoint `60da208` | Queued at the time of this handoff | Current PR-triggered Espressif QEMU patch workflow. No pass/fail conclusion yet. |
-| [Run 46564637636](https://github.com/HelaFaye/qemu_esp32/actions/runs/46564637636), code checkpoint `60da208` | Queued at the time of this handoff | Push-triggered Espressif QEMU patch workflow. |
-| [Run 46564637637](https://github.com/HelaFaye/qemu_esp32/actions/runs/46564637637), code checkpoint `60da208` | Queued at the time of this handoff | Firmware-in-QEMU workflow; it is not evidence of PWM/tach correctness while outputs remain disabled. |
+| [Run 46564645556](https://github.com/HelaFaye/qemu_esp32/actions/runs/46564645556), code checkpoint `60da208` | Failed | Superseded PR-triggered Espressif QEMU patch workflow; not an acceptance run. |
+| [Run 46564637636](https://github.com/HelaFaye/qemu_esp32/actions/runs/46564637636), code checkpoint `60da208` | Failed | Superseded push-triggered Espressif QEMU patch workflow; not an acceptance run. |
+| [Run 46564637637](https://github.com/HelaFaye/qemu_esp32/actions/runs/46564637637), code checkpoint `60da208` | Failed | Superseded firmware-in-QEMU workflow; does not establish PWM/tach behavior while outputs remain disabled. |
 
 Relevant patch corrections already made:
 
