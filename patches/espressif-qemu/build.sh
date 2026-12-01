@@ -74,10 +74,9 @@ for PATCH in "$HERE"/*.patch; do
 import pathlib
 import sys
 
-# Preserve carriage returns: splitlines() would silently normalize CRLF and
-# hide an exact-byte context mismatch from this diagnostic.
-patch_lines = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8").split("\\n")
-source_lines = pathlib.Path(sys.argv[2]).read_bytes().decode("utf-8").split("\\n")
+# Preserve line terminators so CRLF/LF differences remain visible.
+patch_lines = pathlib.Path(sys.argv[1]).read_bytes().decode("utf-8").splitlines(keepends=True)
+source_lines = pathlib.Path(sys.argv[2]).read_bytes().decode("utf-8").splitlines(keepends=True)
 in_soc = False
 i = 0
 while i < len(patch_lines):
@@ -104,10 +103,8 @@ while i < len(patch_lines):
            else "NO exact old-side context match"))
     if not matches:
         print("Expected old-side context:", [repr(x) for x in old])
-        m = __import__("re").match(r"@@ -(\\d+)", header)
-        if m:
-            pos = int(m.group(1)) - 1
-            print("Source at declared line:", [repr(x) for x in source_lines[pos:pos + len(old)]])
+        pos = int(header.split()[1].split(",")[0][1:]) - 1
+        print("Source at declared line:", [repr(x) for x in source_lines[pos:pos + len(old)]])
 PY
         git -C "$DIR" apply --verbose --check "$PATCH" || true
         echo "SoC source around the failed integration:" >&2
