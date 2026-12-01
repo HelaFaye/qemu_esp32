@@ -14,7 +14,7 @@ Python, on the command line, or read from a KiCad design.
 | USB Serial/JTAG | The CDC serial side; start-of-frame packets while plugged in (what HWCDC checks) |
 | RTC_CNTL | Its interrupts and brown-out detector, with the supply a run-time setting |
 | LCD_CAM | Its LCD side: 8080 parallel displays (bus `lcd`), data by GDMA, CS and D/C through the matrix |
-| LEDC | Low-speed mode: four timers and eight channels, APB/REF_TICK clocking, timer count readback, duty/HPOINT latching, and PWM waveforms routed through GPIO-matrix signals 73–80 |
+| LEDC | Low-speed mode: four timers and eight channels, global APB/XTAL clock selection, timer count readback, duty/HPOINT latching, and PWM waveforms routed through GPIO-matrix signals 73–80 |
 | Wi-Fi | Start-up completes (the PHY's calibrations, the MAC's reset). With an access point (`boot(..., wifi=True)`, or `-nic user,model=esp32_wifi`) frames move: a scan finds its networks, a station connects to the open one, gets an address by DHCP and reaches the host (10.0.2.2) over QEMU's network. Without one, a scan finds nothing |
 | SAR ADC | Conversions finish, reading mid-scale whatever the pin (no per-channel model yet) |
 | (Espressif's) | CPUs, flash, PSRAM (`-m`), UART, GDMA, crypto, timers, SDMMC, TWAI, RGB framebuffer |
