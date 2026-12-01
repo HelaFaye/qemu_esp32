@@ -29,8 +29,7 @@ Python, on the command line, or read from a KiCad design.
 | Radio | `sx1262` `sx1261` `sx1268` (LoRa between QEMUs, [`radio/`](../radio/README.md)); Bluetooth through [`bluetooth/`](../bluetooth/README.md) |
 | Board-level | `power-domain` (parts on a switched supply), `bus-noise` (errors on wires), `pin-glitch` (pulses on an input) |
 
-Not yet: LCD_CAM's RGB mode and camera, the ADC's inputs (a voltage per pin), LEDC's
-waveforms (a PWM backlight is always lit), RMT, WPA2 networks and Wi-Fi's own access point mode (the board as the AP), its Bluetooth controller, SX127x radios, and the classic ESP32's and C3's peripherals beyond
+Not yet: LCD_CAM's RGB mode and camera, the ADC's inputs (a voltage per pin), LEDC high-speed mode, hardware fades and fractional-duty dithering, PCNT, WPA2 networks and Wi-Fi's own access point mode (the board as the AP), its Bluetooth controller, SX127x radios, and the classic ESP32's and C3's peripherals beyond
 Espressif's. Each device's properties and lines: the
 [device reference](../patches/espressif-qemu/README.md).
 
