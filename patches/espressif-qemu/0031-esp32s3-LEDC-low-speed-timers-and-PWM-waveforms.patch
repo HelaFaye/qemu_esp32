@@ -24,8 +24,8 @@ Signed-off-by: OpenAI <noreply@openai.com>
  include/hw/misc/esp32s3_ledc.h  | 15 +++++++++++++++
  tests/qtest/esp32s3-ledc-test.c | 134 ++++++++++++++++++++++++++++++
  tests/qtest/meson.build         | 2 +-
- tests/qtest/esp32s3-phy-test.c  | 6 ++++--
- 7 files changed, 646 insertions(+), 12 deletions(-)
+ tests/qtest/esp32s3-phy-test.c  | 7 +++++--
+ 7 files changed, 647 insertions(+), 12 deletions(-)
 diff --git a/hw/misc/esp32s3_ledc.c b/hw/misc/esp32s3_ledc.c
 new file mode 100644
 index 0000000..4db0910
