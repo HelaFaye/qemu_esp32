@@ -601,7 +601,7 @@ new file mode 100644
 index 0000000..cc013250
 --- /dev/null
 +++ b/tests/qtest/esp32s3-ledc-test.c
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,134 @@
 +/*
 + * QTest for ESP32-S3 low-speed LEDC PWM outputs.
 + *
@@ -635,6 +635,7 @@ index 0000000..cc013250
 +    uint32_t conf = (800u << 4) | 10u;
 +    qtest_writel(qts, LEDC_BASE + 0x0d0, 1); /* LEDC_SLOW_CLK_APB */
 +    qtest_writel(qts, TIMER_CONF(timer), conf | BIT(25) | BIT(23));
++    g_assert_cmphex(qtest_readl(qts, TIMER_CONF(timer)), ==, conf);
 +}
 +
 +static void set_channel(QTestState *qts, unsigned channel, unsigned timer,
