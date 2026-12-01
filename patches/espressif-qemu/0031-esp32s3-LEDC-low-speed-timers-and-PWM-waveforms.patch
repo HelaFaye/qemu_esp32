@@ -535,7 +535,7 @@ index 7b96e2f..3f01cfa 100644
      ESP32S3SdrState sdr;                /* The radio's dump engine: raw I/Q */
 +    ESP32S3LEDCState ledc;
      Esp32S3TWAIState twai;
-@@ -605,9 +607,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -641,9 +643,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  #define ESP32S3_MAC_BLOCK_START        0x60033000
  #define ESP32S3_MAC_BLOCK_WORDS        2048
 -/* LEDC (PWM): kept, so its drivers read back their timers' dividers and resolutions (a
@@ -546,7 +546,7 @@ index 7b96e2f..3f01cfa 100644
 -                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS +
 -                                  ESP32S3_LEDC_BLOCK_WORDS];
 +                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS];
-@@ -643,7 +643,2 @@ static bool esp32s3_ana_word(hwaddr a, unsigned *i)
+@@ -679,7 +679,2 @@ static bool esp32s3_ana_word(hwaddr a, unsigned *i)
 -    if (a >= ESP32S3_LEDC_BLOCK_START && a < ESP32S3_LEDC_BLOCK_START + 4 * ESP32S3_LEDC_BLOCK_WORDS) {
 -        *i = ESP32S3_ANA_BLOCK_WORDS + ESP32S3_SENS_BLOCK_WORDS + ESP32S3_BB_BLOCK_WORDS +
 -             ESP32S3_MAC_BLOCK_WORDS + (a - ESP32S3_LEDC_BLOCK_START) / 4;
