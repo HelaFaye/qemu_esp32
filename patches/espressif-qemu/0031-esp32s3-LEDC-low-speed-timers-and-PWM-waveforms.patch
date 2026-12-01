@@ -726,5 +726,26 @@ index 5e372c1..1e5c91a 100644
 -  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test'] : []) + \
 +  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-ledc-test', 'esp32s3-mmu-test'] : []) + \
    (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
+
+diff --git a/tests/qtest/esp32s3-phy-test.c b/tests/qtest/esp32s3-phy-test.c
+index 652cb89..1d64f29 100644
+--- a/tests/qtest/esp32s3-phy-test.c
++++ b/tests/qtest/esp32s3-phy-test.c
+@@ -16,10 +16,12 @@ static void test_kept(void)
+ {
+     QTestState *qts = qtest_init("-machine esp32s3");
+-    const uint32_t regs[] = { 0x6000E000, 0x60008800 + 0x40, 0x60006144, 0x60033c34,
+-                              0x600190A0 /* LEDC timer 0's divider */ };
++    const uint32_t regs[] = { 0x6000E000, 0x60008800 + 0x40, 0x60006144, 0x60033c34 };
+     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
+         qtest_writel(qts, regs[i], 0x12345678);
+         g_assert_cmphex(qtest_readl(qts, regs[i]), ==, 0x12345678);
+     }
++    /* LEDC masks reserved bits and applies timer parameters on PARA_UP. */
++    qtest_writel(qts, 0x600190A0, 0x0200320A); /* divider 800, resolution 10 */
++    g_assert_cmphex(qtest_readl(qts, 0x600190A0), ==, 0x0000320A);
+     qtest_quit(qts);
+ }
+
 -- 
 2.43.0
