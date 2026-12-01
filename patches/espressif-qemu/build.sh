@@ -55,7 +55,48 @@ git -C "$DIR" fetch -q --depth 1 origin "$COMMIT"
 # Work detached at the pinned base. Do not use checkout -B: that can move an
 # existing caller-owned branch named "patched" on every build.
 git -C "$DIR" checkout -q --detach "$COMMIT"
-git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$HERE"/*.patch
+
+# Apply the series one commit at a time so CI identifies the exact failing patch.
+# For every SoC integration patch, compare the resulting source blob with the
+# new blob recorded in its diff header. This catches context-offset applications.
+for PATCH in "$HERE"/*.patch; do
+    PATCH_NAME=${PATCH##*/}
+    if ! git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$PATCH"; then
+        echo "error: failed applying $PATCH_NAME" >&2
+        echo "SoC source blob at failure:" >&2
+        if [ -f "$DIR/hw/xtensa/esp32s3.c" ]; then
+            git -C "$DIR" hash-object hw/xtensa/esp32s3.c >&2
+            sed -n '635,705p' "$DIR/hw/xtensa/esp32s3.c" >&2
+        fi
+        echo "Failed SoC patch section:" >&2
+        git -C "$DIR" am --show-current-patch=diff 2>/dev/null |
+            sed -n '/^diff --git a\/hw\/xtensa\/esp32s3.c /,/^diff --git /p' >&2
+        git -C "$DIR" status --short >&2
+        exit 1
+    fi
+    if grep -q '^diff --git a/hw/xtensa/esp32s3.c ' "$PATCH"; then
+        EXPECTED=$(awk '
+            /^diff --git a\/hw\/xtensa\/esp32s3.c / { in_file=1; next }
+            in_file && /^diff --git / { exit }
+            in_file && /^index / {
+                sub(/^index /, "")
+                split($0, fields, " ")
+                split(fields[1], hashes, "\\.\\.")
+                print hashes[2]
+                exit
+            }
+        ' "$PATCH")
+        ACTUAL=$(git -C "$DIR" hash-object hw/xtensa/esp32s3.c)
+        printf 'SoC patch %s: expected blob prefix %s, actual %s\n' "$PATCH_NAME" "$EXPECTED" "$ACTUAL"
+        case "$ACTUAL" in
+            "$EXPECTED"*) ;;
+            *)
+                echo "error: SoC source differs from patch $PATCH_NAME output blob" >&2
+                exit 1
+                ;;
+        esac
+    fi
+done
 
 OPTS="--target-list=xtensa-softmmu --disable-werror --without-default-features --disable-docs"
 OPTS="$OPTS --enable-gcrypt --enable-slirp --enable-pixman"
