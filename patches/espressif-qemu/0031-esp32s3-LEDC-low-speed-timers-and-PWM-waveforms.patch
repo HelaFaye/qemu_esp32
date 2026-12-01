@@ -18,20 +18,20 @@ The qtest routes four outputs through the S3 GPIO matrix, checks independent
 
 Signed-off-by: OpenAI <noreply@openai.com>
 ---
- hw/misc/esp32s3_ledc.c          | 476 ++++++++++++++++++++++++++++++
+ hw/misc/esp32s3_ledc.c          | 478 ++++++++++++++++++++++++++++++
  hw/misc/meson.build             | 1 +
- hw/xtensa/esp32s3.c             | 24 +++++++++++++++---------
- include/hw/misc/esp32s3_ledc.h  | 15 +++++++++++++++
- tests/qtest/esp32s3-ledc-test.c | 134 ++++++++++++++++++++++++++++++
+ hw/xtensa/esp32s3.c             | 26 +++++++++++++++-----------
+ include/hw/misc/esp32s3_ledc.h  | 14 ++++++++++++++
+ tests/qtest/esp32s3-ledc-test.c | 133 ++++++++++++++++++++++++++++++
  tests/qtest/meson.build         | 2 +-
  tests/qtest/esp32s3-phy-test.c  | 6 ++++--
- 7 files changed, 646 insertions(+), 12 deletions(-)
+ 7 files changed, 646 insertions(+), 14 deletions(-)
 diff --git a/hw/misc/esp32s3_ledc.c b/hw/misc/esp32s3_ledc.c
 new file mode 100644
 index 0000000..4db0910
 --- /dev/null
 +++ b/hw/misc/esp32s3_ledc.c
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,478 @@
 +/*
 + * ESP32-S3 LEDC low-speed PWM peripheral
 + *
@@ -601,7 +601,7 @@ new file mode 100644
 index 0000000..cc013250
 --- /dev/null
 +++ b/tests/qtest/esp32s3-ledc-test.c
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,133 @@
 +/*
 + * QTest for ESP32-S3 low-speed LEDC PWM outputs.
 + *
