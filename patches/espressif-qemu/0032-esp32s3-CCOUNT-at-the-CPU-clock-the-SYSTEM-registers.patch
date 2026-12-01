@@ -1,7 +1,7 @@
-From 44b92da9709ef43c51e720c6e7e841cc02b56288 Mon Sep 17 00:00:00 2001
+From e064ecd47043162b6cd1855ca1612bbe26d296ce Mon Sep 17 00:00:00 2001
 From: HelaFaye <dilsha21@gmail.com>
 Date: Tue, 1 Dec 2026 01:52:13 +0000
-Subject: [PATCH] esp32s3: CCOUNT at the CPU clock the SYSTEM registers select
+Subject: [PATCH 32/32] esp32s3: CCOUNT at the CPU clock the SYSTEM registers select
 
 The cores' clk-in was fixed at the core config's 40 MHz, so CCOUNT, and
 everything timed by it (esp_rom_delay_us, ets_delay_us, the ROM's and

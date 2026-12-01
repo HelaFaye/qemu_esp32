@@ -23,6 +23,31 @@ runs it as a test case in CI (`firmware/`), with qtests for the device models it
 | UDP under load: `endPacket(): could not send data: 12` at 100 rotation packets a second | To do: find what holds the transmit buffers (the Wi-Fi model's TX completion, or lwIP's pool) |
 | The LED's color, not only that frames reached the RMT | To do: a WS2812 on the RMT's pin, decoded to a color the check reads |
 
+## 2.5 Fan-array hub over I2SPI
+
+The fan-array hub uses the same I2SPI v3 selector plane as the SlimeVR sensor chain, but
+the selected target is a locally powered ESP32-S3 fan hub rather than a sensor behind a
+remote sensor-rail switch. The fan-hub selector's four-byte identity status uses bit 4
+for the live `SPI_TRANSACTION_READY` input and bit 5 for `SPI_READY_SUPPORTED`.
+
+| Item | State | Done when |
+|---|---|---|
+| I2SPI fan-hub selector READY model (patch 0031) | **Implemented; CI passed** | The I2SPI QEMU node has a per-node `ready` GPIO input and `fan-hubs=` property; identity reads expose bits 4/5 from the live pin; fan-hub nodes ignore remote sensor-power commands and remain selectable as locally powered targets. |
+| Selector readiness qtest | **Passed** | `esp32s3-i2spi-test/fan-hub-ready` checks default-low, live high/low transitions, status capability, reset behavior, power-command isolation and selection without `SET_SENSOR_POWER`. |
+| ESP32-S3 SPI-slave transport model | To do | Model one 64-byte queued transaction at a time, completion/READY transitions, request then separate response-poll exchange, malformed frames and bounded timeout behavior. |
+| Fan-hub application endpoint/lease model | To do | Exercise the V1 64-byte codec, endpoint operations, duplicate/stale sequence behavior, finite lease expiry and Core 0/Core 1 effect boundary in a fan-hub-specific qtest or firmware-in-QEMU test. |
+
+**Important limit:** patch 0031 tests the selector's GPIO/status representation. It does not
+model the ESP-IDF SPI-slave driver, queue ownership, the 64-byte request/response transaction,
+the portable endpoint or physical READY timing. The existing ICM-45686 device is only a
+stand-in SPI target for checking that a locally powered fan-hub selector can gate chip
+select; it is not a fan-hub endpoint.
+
+Patch-series source: `patches/espressif-qemu/0031-i2spi-fan-hub-ready-input-and-qtests.patch`.
+The authoritative device test remains `esp32s3-i2spi-test`, which now includes a dedicated
+fan-hub READY test. CI evidence and remaining boundaries are tracked in
+[`progress.md](progress.md).
+
 ## 3. ESP-SDR: the radio as a software-defined radio
 
 The ESP32's receiver can hand its raw ADC samples to the CPU through a debug "dump
@@ -173,7 +198,7 @@ Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays 
 
 - **CCOUNT ran at 40 MHz** whatever the CPU clock: with `-icount 2`, every
   `esp_rom_delay_us()` took 6 times its time at 240 MHz (1 ms took 6 ms, the 5 us sync
-  pulse 30 us). Patch 0031 sets the cores' clock from SYSCLK_CONF and CPU_PER_CONF; the
+  pulse 30 us). Patch 0032 sets the cores' clock from SYSCLK_CONF and CPU_PER_CONF; the
   same capture now gives 1.19, 10.19, 100.19 and 1000.24 us (the 0.19 us is
   `gpio_set_level()`'s call, to check against the real board) and a 5.19 us sync.
 - **Interrupt latency** (GPIO4 to the ISR's GPIO5): about 1 us with `-icount 2`.
