@@ -1,0 +1,79 @@
+From 92a1d9388f822df3d258d0d121b34f72682ffd81 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 12:18:57 +0000
+Subject: [PATCH] esp32s3: SYSTEM_PLL_FREQ_SEL is 1 for the 480 MHz PLL, as on
+ the chip
+
+The model had PLL_FREQ_SEL inverted: 0 for 480 MHz, 1 for 320. ESP-IDF
+(clk_ll_bbpll_get_freq_mhz, rtc_clk_bbpll_configure) and the TRM have 1 for
+480. While SYSTEM_CPU_PER_CONF ignored writes that never showed; since
+0032 keeps them, an Arduino-ESP32 3.3 app (ESP-IDF 5.5) reads back a
+240 MHz CPU period on a 320 MHz PLL, which can't be, and
+rtc_clk_cpu_freq_get_config() aborts in setCpuFrequencyMhz() before setup()
+runs: every boot of SlimeVR's S3 build panicked. The reset value is the
+chip's again (480 MHz), and the clock qtest uses the chip's encoding.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Sb26stwPJiCMHhrBWZ2D9q
+---
+ include/hw/xtensa/esp32s3_clk.h  |  4 ++--
+ tests/qtest/esp32s3-clock-test.c | 15 ++++++++-------
+ 2 files changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/include/hw/xtensa/esp32s3_clk.h b/include/hw/xtensa/esp32s3_clk.h
+index e7326a0..938064e 100644
+--- a/include/hw/xtensa/esp32s3_clk.h
++++ b/include/hw/xtensa/esp32s3_clk.h
+@@ -31,8 +31,8 @@
+ /**
+  * Values for SYSTEM_PLL_FREQ_SEL
+  */
+-#define ESP32S3_FREQ_SEL_PLL_480    0
+-#define ESP32S3_FREQ_SEL_PLL_320    1
++#define ESP32S3_FREQ_SEL_PLL_480    1
++#define ESP32S3_FREQ_SEL_PLL_320    0
+ 
+ /**
+  * Values for SYSTEM_CPUPERIOD_SEL
+diff --git a/tests/qtest/esp32s3-clock-test.c b/tests/qtest/esp32s3-clock-test.c
+index 2fe9b70..3d8d5f1 100644
+--- a/tests/qtest/esp32s3-clock-test.c
++++ b/tests/qtest/esp32s3-clock-test.c
+@@ -18,7 +18,7 @@
+ 
+ #define SOC_CLK_SEL(n)  ((uint32_t)(n) << 10)
+ #define XTAL_FREQ_MASK  (0x7fu << 12)
+-#define PLL_320         (1u << 2)
++#define PLL_480         (1u << 2)       /* PLL_FREQ_SEL: 1 is 480 MHz, 0 is 320 MHz */
+ 
+ static uint64_t cpu_hz(QTestState *qts, const char *path)
+ {
+@@ -44,18 +44,19 @@ static void test_cpu_clock(void)
+     uint32_t sysclk = qtest_readl(qts, SYSCLK_CONF);
+     const uint32_t xtal = sysclk & XTAL_FREQ_MASK;
+ 
+-    /* Reset: the PLL at 80 MHz */
++    /* Reset: the PLL (at 480 MHz, as the chip resets) at 80 MHz */
+     check(qts, 80000000);
++    g_assert_cmphex(qtest_readl(qts, CPU_PER_CONF), ==, PLL_480);
+ 
+     /* PLL: 160, 240; 240 from the 320 MHz PLL is 160 */
+-    qtest_writel(qts, CPU_PER_CONF, 1);
++    qtest_writel(qts, CPU_PER_CONF, 1 | PLL_480);
+     check(qts, 160000000);
+-    qtest_writel(qts, CPU_PER_CONF, 2);
++    qtest_writel(qts, CPU_PER_CONF, 2 | PLL_480);
+     check(qts, 240000000);
+-    g_assert_cmphex(qtest_readl(qts, CPU_PER_CONF), ==, 2);
+-    qtest_writel(qts, CPU_PER_CONF, 2 | PLL_320);
+-    check(qts, 160000000);
++    g_assert_cmphex(qtest_readl(qts, CPU_PER_CONF), ==, 2 | PLL_480);
+     qtest_writel(qts, CPU_PER_CONF, 2);
++    check(qts, 160000000);
++    qtest_writel(qts, CPU_PER_CONF, 2 | PLL_480);
+ 
+     /* XTAL (40 MHz) divided by PRE_DIV_CNT + 1; the crystal field is read-only */
+     qtest_writel(qts, SYSCLK_CONF, SOC_CLK_SEL(0) | 0);
+-- 
+2.43.0
+

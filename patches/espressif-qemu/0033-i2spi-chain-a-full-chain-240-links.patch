@@ -1,0 +1,122 @@
+From 53bd373ee9b2de7480ccb95875a78a3a2989003b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 1 Dec 2026 12:08:31 +0000
+Subject: [PATCH] i2spi-chain: a full chain, 240 links
+
+A chain's nodes have 15 ids and 16 channels each, so a full chain has 240
+targets; the model took 64 links. Every target can now be linked, and the
+qtest builds a full chain: 240 icm45686-spi parts, the same part on every
+channel, each reached alone through its own target (a register written
+through each holds its own value), with no two chip selects ever asserted
+together.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Sb26stwPJiCMHhrBWZ2D9q
+---
+ hw/misc/i2spi_chain.c            |  2 +-
+ tests/qtest/esp32s3-i2spi-test.c | 55 ++++++++++++++++++++++++++++++--
+ 2 files changed, 54 insertions(+), 3 deletions(-)
+
+diff --git a/hw/misc/i2spi_chain.c b/hw/misc/i2spi_chain.c
+index 6f1bb29..1ce2ac5 100644
+--- a/hw/misc/i2spi_chain.c
++++ b/hw/misc/i2spi_chain.c
+@@ -45,7 +45,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(I2SPIChainState, I2SPI_CHAIN)
+ 
+ #define MAX_NODES       16      /* Ids 1..15 */
+ #define MAX_CHANNELS    16
+-#define MAX_LINKS       64
++#define MAX_LINKS       ((MAX_NODES - 1) * MAX_CHANNELS)   /* Every target: a full chain */
+ 
+ enum {
+     OP_ARM = 0x01, OP_DISARM_ALL = 0x02, OP_POWER_ALL = 0x03,
+diff --git a/tests/qtest/esp32s3-i2spi-test.c b/tests/qtest/esp32s3-i2spi-test.c
+index fd093a6..76f96fe 100644
+--- a/tests/qtest/esp32s3-i2spi-test.c
++++ b/tests/qtest/esp32s3-i2spi-test.c
+@@ -63,9 +63,8 @@ enum { ARM = 0x01, DISARM_ALL = 0x02, POWER_ALL = 0x03, SET_CS = 0x10, SET_MODE
+     "-device esp32s3.pin-link,pin=10,dev=chain,line=strobe,pull=up " \
+     "-device esp32s3.pin-link,pin=11,dev=chain,line=ready,n=1,pull=down "
+ 
+-static QTestState *board(const char *chain_opts)
++static QTestState *board_devices(const char *devices)
+ {
+-    g_autofree char *devices = g_strdup_printf(DEVICES, chain_opts);
+     g_autofree char *args = g_strdup_printf("-machine esp32s3 %s", devices);
+     QTestState *qts = qtest_init(args);
+ 
+@@ -84,6 +83,12 @@ static QTestState *board(const char *chain_opts)
+     return qts;
+ }
+ 
++static QTestState *board(const char *chain_opts)
++{
++    g_autofree char *devices = g_strdup_printf(DEVICES, chain_opts);
++    return board_devices(devices);
++}
++
+ static bool i2c_xfer(QTestState *qts, const uint8_t *w, int wn, uint8_t *r, int rn)
+ {
+     int c = 0;
+@@ -370,6 +375,51 @@ static void test_fifo(void)
+     qtest_quit(qts);
+ }
+ 
++/* A full chain: 15 nodes of 16 channels, an IMU of the same part on every one of the
++ * 240 targets. Each is reached alone, by its target; none is ever selected with another. */
++static void test_full_chain(void)
++{
++    GString *dev = g_string_new("");
++    GString *links = g_string_new("");
++    GString *nodes = g_string_new("");
++    for (int n = 1; n <= 15; n++) {
++        g_string_append_printf(nodes, "%s%d:16", n > 1 ? "/" : "", n);
++        for (int ch = 0; ch < 16; ch++) {
++            int i = (n - 1) * 16 + ch;
++            g_string_append_printf(dev, "-device icm45686-spi,bus=spi2,cs=%d,id=imu%d ", 10 + i, i);
++            g_string_append_printf(links, "%s0x%02x=imu%d", i ? ":" : "", n << 4 | ch, i);
++        }
++    }
++    g_string_append_printf(dev, "-device i2spi-chain,bus=i2c0,address=0x13,id=chain,"
++                           "nodes=%s,links=%s "
++                           "-device esp32s3.pin-link,pin=10,dev=chain,line=strobe,pull=up ",
++                           nodes->str, links->str);
++    QTestState *qts = board_devices(dev->str);
++
++    g_assert_true(frame(qts, POWER_ALL, 0, 1));
++    for (int n = 1; n <= 15; n++) {
++        for (int ch = 0; ch < 16; ch++) {
++            int i = (n - 1) * 16 + ch;
++            g_assert_true(frame(qts, ARM, n << 4 | ch, 0));
++            write_reg(qts, PIN_STROBE, 0x21, i);         /* Mark this one: FIFO_CONFIG3 */
++            g_assert_cmphex(read_reg(qts, PIN_STROBE, WHO_AM_I), ==, 0xe9);
++        }
++    }
++    /* Each IMU holds its own mark: no write ever reached two */
++    for (int i = 0; i < 240; i += 17) {
++        g_assert_true(frame(qts, ARM, ((i / 16) + 1) << 4 | (i % 16), 0));
++        g_assert_cmphex(read_reg(qts, PIN_STROBE, 0x21), ==, i);
++    }
++    g_assert_cmpuint(qom_u32(qts, "chain", "fights"), ==, 0);
++    g_assert_cmpuint(qom_u32(qts, "imu0", "fights"), ==, 0);
++    g_assert_cmpuint(qom_u32(qts, "imu239", "fights"), ==, 0);
++    g_assert_cmpuint(qom_u32(qts, "chain", "arms"), ==, 240 + 15);
++    qtest_quit(qts);
++    g_string_free(dev, true);
++    g_string_free(links, true);
++    g_string_free(nodes, true);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -380,5 +430,6 @@ int main(int argc, char **argv)
+     qtest_add_func("/esp32s3/i2spi/bad-frames", test_bad_frames);
+     qtest_add_func("/esp32s3/i2spi/no-nodes-and-misflash", test_no_nodes_and_misflash);
+     qtest_add_func("/esp32s3/i2spi/fifo", test_fifo);
++    qtest_add_func("/esp32s3/i2spi/full-chain", test_full_chain);
+     return g_test_run();
+ }
+-- 
+2.43.0
+
