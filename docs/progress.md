@@ -1,22 +1,82 @@
 # Progress and engineering handoff
 
 **Updated:** 2026-11-30 (America/Los_Angeles)
-**Workstream:** ESP32-S3 fan-array controller emulation
+**Workstream:** Cross-project ESP32 emulation accuracy; current implementation thread: ESP32-S3 fan-array controller
 **Branch:** [`wip/fan-v1-ledc-pcnt-waveforms`](https://github.com/HelaFaye/qemu_esp32/tree/wip/fan-v1-ledc-pcnt-waveforms)
 **Pull request:** [#3 — ESP32-S3: emulate low-speed LEDC PWM outputs](https://github.com/HelaFaye/qemu_esp32/pull/3) (draft)
-**Code checkpoint before this documentation update:** `60da208ff367bb545056e5653feb4ea8474e079a`
+**Code / CI checkpoint audited:** `3e8ed3bb1048a2e6bb7d3c85674447873570f9c2`
+**Latest exact-head PR run:** [46566974734](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566974734) — failed during patch application, before QEMU build or qtests
 
-> This document is the handoff record, not a declaration that the current patch is validated. Patch 0031 has not yet completed a successful build-and-qtest CI run.
+> This document is the handoff record, not a declaration that the current patch is validated. Patch 0031 has not completed a successful full-series application, build, or qtest run. The latest exact-head CI run fails while applying patch 0031; compilation and qtests were skipped.
 
 ## Current state
 
 | Area | State | Evidence / next gate |
 |---|---|---|
-| LEDC model | Implemented in patch 0031; **CI pending** | Four low-speed timers, eight channels, global APB/XTAL selection, Q8 divider, virtual-time PWM edges and qtest are in the patch series. Do not mark it complete until the current PR head builds and its qtests pass. |
-| Patch-series application | Earlier failures corrected in the current patch; **latest head not yet checked** | The last completed run failed applying an older revision of patch 0031 at `hw/xtensa/esp32s3.c:605`. The SoC hunk was subsequently rebased to remove the complete patch-0018 LEDC shadow block, including its comment. |
+| LEDC model | Implemented in patch 0031; **not validated** | Four low-speed timers, eight channels, global APB/XTAL selection, Q8 divider, virtual-time PWM edges and a qtest are present in the patch. No evidence yet that this code compiles or passes qtests. |
+| Patch-series application | **Blocked** on current head | Exact-head PR and push workflows fail applying patch 0031 to `hw/xtensa/esp32s3.c` at the hunk reported around line 645. QEMU compilation and qtests do not run. See the CI table and reproduction instructions below. |
 | PCNT model | Not implemented | ESP-IDF 5.5.6 register/driver audit completed; exact register map and signal-routing dependency are recorded below. |
 | Tach pulse source | Not implemented | Add only after PCNT and GPIO-matrix input routing are modelled and qtested. |
 | Fan firmware integration | Boot smoke only; outputs disabled | The current firmware QEMU check does not validate PWM or tach behavior. Keep that limitation explicit. |
+
+## Cross-project objective and fidelity rules
+
+This fan-controller branch is one workstream in the broader goal: make the emulator
+accurate enough for the repository's different ESP32 projects to exercise real driver
+paths, not build a fan-only mock. The plan's gbagate, SlimeVR and ESP-SDR workstreams
+remain first-class users of shared silicon models.
+
+For each model, state which level is demonstrated: register/driver compatibility,
+functional behavior, timing, pin/bus waveforms, or analog/physical behavior. Keep these
+claims separate. A boot test proves only that the tested boot path completed. It does not
+prove register semantics, timing, signal routing, or behavior under errors and load.
+
+Prefer documented register definitions and SDK/driver sources for semantics; qtests for
+isolated state, interrupt and timing behavior; real firmware for integration; and
+hardware captures when available. Pin each check to its chip variant, SDK version and
+firmware revision. Keep approximations and unmodelled features explicit. Do not move
+the MI50 fan's airflow, acoustic or thermal plant into QEMU; QEMU models the ESP32
+controller's digital interface, while the cooling simulator owns the physical plant.
+
+## Immediate blocker: patch 0031 does not apply
+
+The current CI failure is not a compile error or a failing LEDC qtest. In both exact-head
+Espressif QEMU workflows, patch application stops at `hw/xtensa/esp32s3.c:645` while
+applying patch 0031. The `QTests` step is skipped. The firmware workflow stops at its
+QEMU build prerequisite, so it provides no firmware integration result.
+
+The failure was checked in run logs, not inferred from the PR summary:
+
+- PR run [46566974734](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566974734)
+  and push run [46566969454](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566969454)
+  both tested `3e8ed3bb1048a2e6bb7d3c85674447873570f9c2` and failed at patch application.
+- Firmware run [46566969619](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566969619)
+  failed in the QEMU prerequisite; downstream firmware jobs were skipped.
+- Legacy examples run [46566969496](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566969496)
+  passed, but is not evidence for the LEDC patch.
+
+A partial manual reconstruction of selected `hw/xtensa/esp32s3.c` patch hunks found
+the LEDC shadow-block context in the expected post-0018 state and could apply the
+patch-0031 SoC hunks. That reconstruction did not replay every patch through Git and
+did not reproduce the CI failure. Treat the failure's cause as **unresolved** until a
+clean full-stack `git am` run captures the exact failing preimage.
+
+### Next engineer: required completion sequence
+
+1. Reproduce with `patches/espressif-qemu/build.sh` in a new empty workspace against
+   the unchanged pinned `BASE`. Preserve the failed workspace and exact logs.
+2. Inspect `git am --show-current-patch=diff`, the failing source region, working-tree
+   diff, and the source blob hash. Compare all context with patch 0031's preimage.
+   Regenerate/rebase patch 0031 from the exact post-0030 tree; do not guess at offsets.
+3. Re-run the clean patch application. Only then compile QEMU and run the LEDC qtest,
+   the existing PHY qtest and the complete Espressif QEMU qtest workflow.
+4. Once LEDC is green, implement GPIO-matrix input propagation as an independently
+   qtested layer, then the PCNT device and its qtests. Keep the PCNT hardware filter
+   separate from the GPIO timestamp ISR path.
+5. Add the deterministic tach source only after PCNT and GPIO input routing pass.
+   Enable fan firmware outputs and integration tests only after those peripheral gates.
+6. Update this handoff and `docs/plan.md` with the exact green source SHA, CI run IDs,
+   test names/counts, remaining fidelity limitations, and next gate.
 
 ## LEDC implementation checkpoint
 
@@ -38,6 +98,10 @@ Known scope limits: low-speed mode only; no high-speed mode, RC_FAST clock, hard
 
 | Run / commit | Result | Notes |
 |---|---|---|
+| [Run 46566974734](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566974734), PR event, head `3e8ed3b` | **Failed before build** | Exact current PR head. Python suite: 21 passed, 1 skipped. `patches/espressif-qemu/build.sh` failed applying patch 0031 at `hw/xtensa/esp32s3.c:645`; QTests skipped. |
+| [Run 46566969454](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566969454), push event, head `3e8ed3b` | **Failed before build** | Same patch-application failure on the exact same code SHA. |
+| [Run 46566969619](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566969619), firmware workflow, head `3e8ed3b` | **Failed at QEMU build prerequisite** | The `qemu` job fails during patch application; all firmware test jobs are skipped. No firmware result. |
+| [Run 46566969496](https://github.com/HelaFaye/qemu_esp32/actions/runs/46566969496), legacy examples, head `3e8ed3b` | Passed | Unrelated ESP-IDF 4.1 legacy examples workflow; it does not validate patch 0031. |
 | [Run 46563350172](https://github.com/HelaFaye/qemu_esp32/actions/runs/46563350172), old head `3ce9381` | Failed before QEMU compile/qtests | Python suite: 21 passed, 1 skipped. Patch 0031 did not apply at `hw/xtensa/esp32s3.c:605`; this is a superseded patch revision. |
 | [Run 46564645556](https://github.com/HelaFaye/qemu_esp32/actions/runs/46564645556), code checkpoint `60da208` | Queued at the time of this handoff | Current PR-triggered Espressif QEMU patch workflow. No pass/fail conclusion yet. |
 | [Run 46564637636](https://github.com/HelaFaye/qemu_esp32/actions/runs/46564637636), code checkpoint `60da208` | Queued at the time of this handoff | Push-triggered Espressif QEMU patch workflow. |
@@ -50,7 +114,7 @@ Relevant patch corrections already made:
 - `5acdb4b`: modelled timer reset as a self-clearing pulse rather than a retained register bit.
 - `60da208`: synchronized patch summary and unified-diff line counts after the reset change.
 
-The run IDs above refer to the code checkpoint before this documentation update. These documentation commits advance the PR head and trigger new workflow runs; for acceptance, inspect the latest run whose `head_sha` exactly matches the final branch head after these docs commits.
+The prior run IDs describe code head `3e8ed3b`. This documentation update advances the branch head and will trigger fresh runs; those runs must be checked independently, and a documentation-only pass must not be mistaken for LEDC validation.
 
 ## PCNT: verified design facts and implementation boundary
 
@@ -77,9 +141,9 @@ Patch 0001 currently stores writes to `FUNCn_IN_SEL_CFG` in `func_in_sel[]`, but
 
 ## Next engineer: resume in this order
 
-1. **Finish PR #3 validation first.** Check [PR #3](https://github.com/HelaFaye/qemu_esp32/pull/3) and the latest `Espressif QEMU patches` Actions run. Confirm its `head_sha` matches the latest branch head after the documentation commits. Do not rely on the queued run for the earlier `60da208` checkpoint if a later docs commit has already advanced the branch.
-2. **If patch application fails, stop at the first hunk.** Reproduce with `patches/espressif-qemu/build.sh`; inspect the actual post-0030 file contents and rebase patch 0031 against that post-0030 state. Do not change `patches/espressif-qemu/BASE` to hide context errors. Keep the patch trailer, unified-diff hunk counts and summary synchronized.
-3. **Once the patch stack applies, finish compilation and qtests.** Fix compiler/link errors first, then run `esp32s3-ledc-test`, the existing `esp32s3-phy-test`, and the full Espressif QEMU qtest workflow. Record the exact green commit and run IDs here.
+1. **Reproduce the exact patch failure from a clean workspace.** Use the pinned `patches/espressif-qemu/BASE` and a new, empty build directory: `patches/espressif-qemu/build.sh /tmp/esp-qemu-ledc-repro`. Do not reuse a dirty checkout. Confirm that all patches 0001–0030 apply and that 0031 is the first failure.
+2. **Inspect the actual post-0030 tree before editing patch 0031.** Capture `git status`, `git diff`, `git am --show-current-patch=diff`, the failing `hw/xtensa/esp32s3.c` region, and `git hash-object hw/xtensa/esp32s3.c`. Compare the actual preimage with patch 0031's `index` line and every old-context line. A partial replay of selected SoC hunks found the LEDC-shadow context present, but it did not reproduce the complete Git application and is not validation evidence. Do not change `BASE`, blindly shift hunk line numbers, or use fuzz/offsets to hide a real context mismatch. Regenerate patch 0031 from the exact post-0030 tree if that is the mismatch; keep the commit trailer, diffstat and hunk counts synchronized.
+3. **Only after clean application, validate the implementation.** Compile QEMU, run `esp32s3-ledc-test` and `esp32s3-phy-test`, then run the full Espressif QEMU qtest workflow. Inspect every job and record exact green `head_sha` and run IDs. The firmware workflow's existing outputs-disabled boot smoke is not PWM/tach evidence.
 4. **Implement the S3 PCNT device.** Start with the four units/two channels, register map above, signed counters, edge/level actions, per-unit limits, reset/pause, interrupt/watchpoint status and APB-cycle glitch filter. Add GPIO-matrix input routing as a separate, testable prerequisite rather than hardwiring tach GPIOs inside PCNT.
 5. **Add PCNT qtests before the synthetic tach source.** Cover four independent units, both channels, positive/negative edge actions, control-level actions, signed count readback, limits/status, reset/clear/pause, interrupt clear/mask and sub-threshold versus accepted pulse widths. Exercise filter configuration at multiple APB clock assumptions rather than baking 80 cycles into the peripheral.
 6. **Add a deterministic `fan-tach-source` device** only after PCNT and input routing pass. Give each port configurable RPM, pulses/revolution, pulse width, enable/stall, dropped edges and deterministic jitter. Drive the same GPIO/pin-link path used by real external signals.
