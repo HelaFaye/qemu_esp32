@@ -68,6 +68,17 @@ for PATCH in "$HERE"/*.patch; do
             git -C "$DIR" hash-object hw/xtensa/esp32s3.c >&2
             sed -n '635,705p' "$DIR/hw/xtensa/esp32s3.c" >&2
         fi
+        echo "Staged SoC index entry:" >&2
+        git -C "$DIR" ls-files -s -- hw/xtensa/esp32s3.c >&2
+        echo "Worktree SoC blob:" >&2
+        git -C "$DIR" hash-object hw/xtensa/esp32s3.c >&2
+        echo "Index SoC blob:" >&2
+        git -C "$DIR" show :hw/xtensa/esp32s3.c | git -C "$DIR" hash-object --stdin >&2
+        echo "Cached/worktree diff:" >&2
+        git -C "$DIR" diff --cached -- hw/xtensa/esp32s3.c >&2
+        git -C "$DIR" diff -- hw/xtensa/esp32s3.c >&2
+        echo "Index-only patch check:" >&2
+        git -C "$DIR" apply --cached --verbose --check "$PATCH" || true
         # Compare each old-side hunk to the exact preimage before asking Git
         # to apply it. This distinguishes bad hunk context from apply machinery.
         python3 - "$PATCH" "$DIR/hw/xtensa/esp32s3.c" <<'PY'
