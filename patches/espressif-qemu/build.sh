@@ -68,9 +68,14 @@ for PATCH in "$HERE"/*.patch; do
             git -C "$DIR" hash-object hw/xtensa/esp32s3.c >&2
             sed -n '635,705p' "$DIR/hw/xtensa/esp32s3.c" >&2
         fi
-        echo "Failed SoC patch section:" >&2
-        git -C "$DIR" am --show-current-patch=diff 2>/dev/null |
-            sed -n '/^diff --git a\/hw\/xtensa\/esp32s3.c /,/^diff --git /p' >&2
+        # Abort the failed mail apply, then let git apply write reject files so
+        # the exact mismatching hunk is visible in the CI log.
+        git -C "$DIR" am --abort
+        git -C "$DIR" apply --verbose --reject "$PATCH" || true
+        find "$DIR" -type f -name '*.rej' -print -exec cat {} \\; >&2
+        echo "SoC source around every failing hunk:" >&2
+        nl -ba "$DIR/hw/xtensa/esp32s3.c" | sed -n '635,705p;1040,1075p' >&2
+        git -C "$DIR" diff -- hw/xtensa/esp32s3.c >&2
         git -C "$DIR" status --short >&2
         exit 1
     fi
