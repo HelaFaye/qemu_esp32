@@ -523,7 +523,7 @@ index e46019c..2c1b701 100644
    'esp32s3_pms.c',
    'esp_hmac.c',
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
-index 7b96e2f..3f01cfa 100644
+index 7b96e2f..b3a25ec 100644
 --- a/hw/xtensa/esp32s3.c
 +++ b/hw/xtensa/esp32s3.c
 @@ -31,2 +31,3 @@
