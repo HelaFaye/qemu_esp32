@@ -72,7 +72,7 @@ for PATCH in "$HERE"/*.patch; do
         # the exact mismatching hunk is visible in the CI log.
         git -C "$DIR" am --abort
         git -C "$DIR" apply --verbose --reject "$PATCH" || true
-        find "$DIR" -type f -name '*.rej' -print -exec cat {} \\; >&2
+        find "$DIR" -type f -name '*.rej' -print -exec cat {} \; >&2
         echo "SoC source around every failing hunk:" >&2
         nl -ba "$DIR/hw/xtensa/esp32s3.c" | sed -n '635,705p;1040,1075p' >&2
         git -C "$DIR" diff -- hw/xtensa/esp32s3.c >&2
