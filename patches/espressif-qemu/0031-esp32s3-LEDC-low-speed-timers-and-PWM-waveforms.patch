@@ -400,23 +400,25 @@ index 0000000..4db0910
 +        if (timer >= LEDC_TIMER_COUNT || offset != 0) {
 +            return;
 +        }
-+        s->timer_conf_reg[timer] = value & ~TIMER_PARA_UP;
 +        uint32_t old_conf = s->timer_conf_active[timer];
 +        uint32_t old_div = old_conf & (TIMER_DIVIDER_MASK << 4);
 +        uint32_t old_res = old_conf & TIMER_RESOLUTION_MASK;
 +        uint32_t old_count = old_div && old_res ?
 +            ledc_timer_count(s, timer, now, NULL) : 0;
-+        uint32_t new_conf = s->timer_conf_reg[timer];
-+        uint32_t active_conf = old_conf & ~(TIMER_RESET | TIMER_PAUSE);
++        /* TIMER_RST is a self-clearing pulse. Do not retain it in the
++         * register readback or in the active timer configuration. */
++        uint32_t new_conf = value & ~(TIMER_PARA_UP | TIMER_RESET);
++        s->timer_conf_reg[timer] = new_conf;
++        uint32_t active_conf = old_conf & ~TIMER_PAUSE;
 +
-+        /* RESET and PAUSE take effect without the parameter-update strobe. */
-+        active_conf |= new_conf & (TIMER_RESET | TIMER_PAUSE);
++        /* PAUSE takes effect without the parameter-update strobe. */
++        active_conf |= new_conf & TIMER_PAUSE;
 +        if (value & TIMER_PARA_UP) {
 +            active_conf = new_conf;
 +        }
 +        s->timer_conf_active[timer] = active_conf;
 +        s->timer_counter_base[timer] =
-+            (active_conf & TIMER_RESET) ? 0 : old_count;
++            (value & TIMER_RESET) ? 0 : old_count;
 +        s->timer_epoch_ns[timer] = now;
 +        ledc_update_timer_channels(s, timer);
 +        return;
@@ -633,7 +635,6 @@ index 0000000..cc013250
 +    uint32_t conf = (800u << 4) | 10u;
 +    qtest_writel(qts, LEDC_BASE + 0x0d0, 1); /* LEDC_SLOW_CLK_APB */
 +    qtest_writel(qts, TIMER_CONF(timer), conf | BIT(25) | BIT(23));
-+    qtest_writel(qts, TIMER_CONF(timer), conf | BIT(25));
 +}
 +
 +static void set_channel(QTestState *qts, unsigned channel, unsigned timer,
