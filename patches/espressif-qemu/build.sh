@@ -68,15 +68,47 @@ for PATCH in "$HERE"/*.patch; do
             git -C "$DIR" hash-object hw/xtensa/esp32s3.c >&2
             sed -n '635,705p' "$DIR/hw/xtensa/esp32s3.c" >&2
         fi
-        # Abort the failed mail apply, then let git apply write reject files so
-        # the exact mismatching hunk is visible in the CI log.
-        git -C "$DIR" am --abort
-        git -C "$DIR" apply --verbose --reject "$PATCH" || true
-        find "$DIR" -type f -name '*.rej' -print -exec cat {} \; >&2
-        echo "SoC source around every failing hunk:" >&2
+        # Compare each old-side hunk to the exact preimage before asking Git
+        # to apply it. This distinguishes bad hunk context from apply machinery.
+        python3 - "$PATCH" "$DIR/hw/xtensa/esp32s3.c" <<'PY'
+import pathlib
+import sys
+
+patch_lines = pathlib.Path(sys.argv[1]).read_text().splitlines()
+source_lines = pathlib.Path(sys.argv[2]).read_text().splitlines()
+in_soc = False
+i = 0
+while i < len(patch_lines):
+    line = patch_lines[i]
+    if line.startswith("diff --git "):
+        in_soc = line == "diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c"
+        i += 1
+        continue
+    if not in_soc or not line.startswith("@@"):
+        i += 1
+        continue
+    header = line
+    old = []
+    i += 1
+    while i < len(patch_lines) and not patch_lines[i].startswith("@@") and not patch_lines[i].startswith("diff --git "):
+        item = patch_lines[i]
+        if item.startswith(" ") or item.startswith("-"):
+            old.append(item[1:])
+        i += 1
+    matches = [n for n in range(len(source_lines) - len(old) + 1)
+               if source_lines[n:n + len(old)] == old]
+    print(f"preimage {header}: " +
+          (f"exact context at source line(s) {[n + 1 for n in matches]}" if matches
+           else "NO exact old-side context match"))
+    if not matches:
+        print("Expected old-side context:")
+        print("\\n".join(old))
+PY
+        git -C "$DIR" apply --verbose --check "$PATCH" || true
+        echo "SoC source around the failed integration:" >&2
         nl -ba "$DIR/hw/xtensa/esp32s3.c" | sed -n '635,705p;1040,1075p' >&2
-        git -C "$DIR" diff -- hw/xtensa/esp32s3.c >&2
         git -C "$DIR" status --short >&2
+
         exit 1
     fi
     if grep -q '^diff --git a/hw/xtensa/esp32s3.c ' "$PATCH"; then
