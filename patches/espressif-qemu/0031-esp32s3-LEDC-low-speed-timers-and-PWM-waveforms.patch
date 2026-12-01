@@ -34,7 +34,7 @@ new file mode 100644
 index 0000000..4db0910
 --- /dev/null
 +++ b/hw/misc/esp32s3_ledc.c
-@@ -0,0 +1,445 @@
+@@ -0,0 +1,458 @@
 +/*
 + * ESP32-S3 LEDC low-speed PWM peripheral
 + *
@@ -98,10 +98,13 @@ index 0000000..4db0910
 +
 +typedef struct ESP32S3LEDCChannel {
 +    uint32_t conf0;
++    uint32_t conf0_active;
 +    uint32_t hpoint;
++    uint32_t hpoint_active;
 +    uint32_t duty_reg;
 +    uint32_t duty_active;
 +    uint32_t conf1;
++    bool duty_start_pending;
 +    int output_level;
 +    QEMUTimer timer;
 +} ESP32S3LEDCChannel;
@@ -207,7 +210,7 @@ index 0000000..4db0910
 +static void ledc_update_channel(ESP32S3LEDCState *s, unsigned channel)
 +{
 +    ESP32S3LEDCChannel *ch = &s->channel[channel];
-+    unsigned timer = ch->conf0 & CH_TIMER_SELECT;
++    unsigned timer = ch->conf0_active & CH_TIMER_SELECT;
 +    uint32_t resolution = ledc_resolution(s, timer);
 +    uint32_t period;
 +    uint32_t duty;
@@ -221,20 +224,20 @@ index 0000000..4db0910
 +    int level;
 +
 +    timer_del(&ch->timer);
-+    if (!(ch->conf0 & CH_SIG_OUT_ENABLE)) {
-+        ledc_set_output(s, channel, !!(ch->conf0 & CH_IDLE_LEVEL));
++    if (!(ch->conf0_active & CH_SIG_OUT_ENABLE)) {
++        ledc_set_output(s, channel, !!(ch->conf0_active & CH_IDLE_LEVEL));
 +        return;
 +    }
 +    if (!ledc_divider(s, timer) || resolution == 0 ||
 +        (s->timer_conf_active[timer] & TIMER_RESET)) {
-+        ledc_set_output(s, channel, !!(ch->conf0 & CH_IDLE_LEVEL));
++        ledc_set_output(s, channel, !!(ch->conf0_active & CH_IDLE_LEVEL));
 +        return;
 +    }
 +
 +    period = 1U << resolution;
 +    duty = (ch->duty_active & CH_DUTY_MASK) >> 4;
 +    duty = MIN(duty, period);
-+    hpoint = (ch->hpoint & CH_HPOINT_MASK) % period;
++    hpoint = (ch->hpoint_active & CH_HPOINT_MASK) % period;
 +    count = ledc_timer_count(s, timer, now, &fraction);
 +    position = (count + period - hpoint) % period;
 +
@@ -285,7 +288,7 @@ index 0000000..4db0910
 +static void ledc_update_timer_channels(ESP32S3LEDCState *s, unsigned timer)
 +{
 +    for (unsigned ch = 0; ch < LEDC_CHANNEL_COUNT; ch++) {
-+        if ((s->channel[ch].conf0 & CH_TIMER_SELECT) == timer) {
++        if ((s->channel[ch].conf0_active & CH_TIMER_SELECT) == timer) {
 +            ledc_update_channel(s, ch);
 +        }
 +    }
@@ -356,11 +359,19 @@ index 0000000..4db0910
 +        switch (offset) {
 +        case 0x00:
 +            s->channel[ch].conf0 = value & ~CH_PARA_UP;
-+            ledc_update_channel(s, ch);
++            if (value & CH_PARA_UP) {
++                /* LOW_SPEED_UPDATE atomically latches the channel shadow. */
++                s->channel[ch].conf0_active = s->channel[ch].conf0;
++                s->channel[ch].hpoint_active = s->channel[ch].hpoint;
++                if (s->channel[ch].duty_start_pending) {
++                    s->channel[ch].duty_active = s->channel[ch].duty_reg;
++                    s->channel[ch].duty_start_pending = false;
++                }
++                ledc_update_channel(s, ch);
++            }
 +            break;
 +        case 0x04:
 +            s->channel[ch].hpoint = value & CH_HPOINT_MASK;
-+            ledc_update_channel(s, ch);
 +            break;
 +        case 0x08:
 +            s->channel[ch].duty_reg = value & CH_DUTY_MASK;
@@ -368,8 +379,7 @@ index 0000000..4db0910
 +        case 0x0c:
 +            s->channel[ch].conf1 = value & ~CH_DUTY_START;
 +            if (value & CH_DUTY_START) {
-+                s->channel[ch].duty_active = s->channel[ch].duty_reg;
-+                ledc_update_channel(s, ch);
++                s->channel[ch].duty_start_pending = true;
 +            }
 +            break;
 +        default:
@@ -437,10 +447,13 @@ index 0000000..4db0910
 +        ESP32S3LEDCChannel *channel = &s->channel[ch];
 +        timer_del(&channel->timer);
 +        channel->conf0 = 0;
++        channel->conf0_active = 0;
 +        channel->hpoint = 0;
++        channel->hpoint_active = 0;
 +        channel->duty_reg = 0;
 +        channel->duty_active = 0;
 +        channel->conf1 = 0;
++        channel->duty_start_pending = false;
 +        channel->output_level = 0;
 +        qemu_set_irq(s->sig_out[ch], 0);
 +    }
@@ -572,7 +585,7 @@ new file mode 100644
 index 0000000..cc013250
 --- /dev/null
 +++ b/tests/qtest/esp32s3-ledc-test.c
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,132 @@
 +/*
 + * QTest for ESP32-S3 low-speed LEDC PWM outputs.
 + *
@@ -613,9 +626,8 @@ index 0000000..cc013250
 +{
 +    qtest_writel(qts, CH_HPOINT(channel), 0);
 +    qtest_writel(qts, CH_DUTY(channel), duty_ticks << 4);
++    qtest_writel(qts, CH_CONF1(channel), BIT(31)); /* DUTY_START */
 +    qtest_writel(qts, CH_CONF0(channel), timer | BIT(2) | BIT(4));
-+    qtest_writel(qts, CH_CONF0(channel), timer | BIT(2));
-+    qtest_writel(qts, CH_CONF1(channel), BIT(31));
 +}
 +
 +static bool pin_level(QTestState *qts, unsigned pin)
@@ -692,8 +704,7 @@ index 0000000..cc013250
 +    g_assert_true(pin_level(qts, 4));
 +
 +    /* Disable the channel output independently of the timer. */
-+    qtest_writel(qts, CH_CONF0(0), BIT(4));
-+    qtest_writel(qts, CH_CONF0(0), 0);
++    qtest_writel(qts, CH_CONF0(0), BIT(4)); /* latch output disabled */
 +    g_assert_false(pin_level(qts, 4));
 +    qtest_quit(qts);
 +}
