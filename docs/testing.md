@@ -25,6 +25,7 @@ patched tree, `tests/qtest/`:
 | `esp32s3-mmu-test` | One flash page at two virtual pages: unmapping one leaves the other readable |
 | `esp32s3-sdr-test` | The dump engine: tuning by the analog I2C master and the hop register, a tone at each rate (its level, its offset, not its image), noise and the gain field, which bank and lanes a capture writes, an AM/Manchester burst read back bit by bit |
 | `esp32s3-i2spi-test` | An I2SPI chain and ICM-45686s: identity reads, sensor power, one-hot arming, the strobe and software chip selects, malformed frames, an empty cable, a mis-flashed node, a two-select fight seen; the FIFO's packets |
+| `esp32s3-clock-test` | The cores' clock (CCOUNT's rate): each SYSCLK_CONF/CPU_PER_CONF selection on the SoC's clock and both cores' clk-in, and a reset back to 80 MHz |
 | `esp32s3-lcd-cam-test` | LCD_CAM: an ST7789 on its parallel bus, commands and pixels by GDMA, byte order, the done interrupt; the glass read back exactly |
 
 ```sh
@@ -33,7 +34,7 @@ for t in esp32s3-intmatrix-test esp32s3-gpio-test esp32s3-gpspi-test esp32s3-spi
          esp32s3-i2c-test esp32s3-i2c-devices-test esp32s3-sx1262-test \
          esp32s3-usb-serial-jtag-test esp32s3-brownout-test esp32s3-phy-test \
          esp32s3-lcd-cam-test esp32s3-wifi-test esp32s3-rmt-test esp32s3-mmu-test esp32s3-sdr-test \
-         esp32s3-i2spi-test; do
+         esp32s3-i2spi-test esp32s3-clock-test; do
   ninja tests/qtest/$t && QTEST_QEMU_BINARY=./qemu-system-xtensa ./tests/qtest/$t
 done
 ```

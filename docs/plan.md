@@ -140,11 +140,11 @@ Each becomes waveform-accurate with a qtest that checks its edges in a VCD.
 At 24 MHz a sample is 41.7 ns: signals up to about 4 MHz are measurable; edge times are
 known to one sample.
 
-1. **A test firmware** (`firmware/gpio-validate`, a minimal ESP-IDF app of this repo's,
-   like `wifi-start`): segments, each started by a sync pulse on D0 (GPIO1):
+1. **A test firmware** ([`firmware/gpio-validate`](../firmware/gpio-validate/README.md),
+   a minimal ESP-IDF app of this repo's, like `wifi-start`): segments, each started by a sync pulse on D0 (GPIO1):
    GPIO pulses timed by `esp_rom_delay_us` (1, 10, 100, 1000 us); a CPU-speed toggle
-   burst; GPIO interrupt latency (a jumper from an output to an input, the ISR toggling a
-   third pin); LEDC at 1 kHz/50 %, 10 kHz/25 %, 100 kHz; RMT WS2812 frames; UART1 TX at
+   burst; GPIO interrupt latency (an input-output pin reads its own output, no jumper; the
+   ISR copies it to another pin); LEDC at 1 kHz/50 %, 10 kHz/25 %, 100 kHz; RMT WS2812 frames; UART1 TX at
    115200 and 1 Mbaud; SPI mode 0 at 1 and 4 MHz (SCLK, MOSI, CS); I2C at 100 and 400 kHz
    with board pull-ups; a pin's pulls and open drain.
 2. **Channels**: D0 sync on GPIO1, D1-D9 on GPIO2-10 (the SuperMini's header pins; check
@@ -168,3 +168,14 @@ known to one sample.
 
 Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays within
 1 %; decoded content identical.
+
+### Findings so far (emulated side)
+
+- **CCOUNT ran at 40 MHz** whatever the CPU clock: with `-icount 2`, every
+  `esp_rom_delay_us()` took 6 times its time at 240 MHz (1 ms took 6 ms, the 5 us sync
+  pulse 30 us). Patch 0031 sets the cores' clock from SYSCLK_CONF and CPU_PER_CONF; the
+  same capture now gives 1.19, 10.19, 100.19 and 1000.24 us (the 0.19 us is
+  `gpio_set_level()`'s call, to check against the real board) and a 5.19 us sync.
+- **Interrupt latency** (GPIO4 to the ISR's GPIO5): about 1 us with `-icount 2`.
+- **The toggle burst's** shortest edge is 12 ns (3 instructions at 4 ns); the real board's
+  GPIO writes go through the APB and will be slower: the first number `fit` should give.
