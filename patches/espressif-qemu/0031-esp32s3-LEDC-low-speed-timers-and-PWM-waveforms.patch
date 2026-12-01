@@ -411,9 +411,6 @@ index 0000000..4db0910
 +        return;
 +    }
 +
-+    if (addr == 0x190)        return;
-+    }
-+
 +    if (addr == 0x190) {
 +        s->global_conf = value;
 +    }
