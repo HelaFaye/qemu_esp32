@@ -6,6 +6,37 @@ runs it as a test case in CI (`firmware/`), with qtests for the device models it
 
 The current implementation state, CI record and resumable handoff are in [progress.md](progress.md).
 
+## Emulator accuracy contract
+
+The repository's goal is to make QEMU a dependable, evidence-backed emulator for the
+ESP32-based projects in this workspace, not merely to boot one demonstration firmware.
+That includes the ESP32-S3 fan-array controller, gbagate, SlimeVR-derived firmware, and
+the ESP-SDR experiments, while keeping the model reusable by other projects.
+
+Treat accuracy as a set of separately evidenced levels rather than a single pass/fail
+claim:
+
+- **Register / driver compatibility:** documented addresses, masks, reserved bits,
+  read/write side effects, reset values, clock gates, and driver-visible status.
+- **Functional behavior:** correct state transitions, data movement, protocol framing,
+  FIFO/DMA behavior, limits, interrupts, error paths, and interactions between blocks.
+- **Timing behavior:** clock sources/dividers, virtual-time scheduling, latency,
+  backpressure, timeouts, and ordering under concurrent activity.
+- **Pin / bus behavior:** GPIO-matrix and IO_MUX routing, polarity, electrical drive
+  semantics where modeled, and edge-accurate waveforms on externally observable pins.
+- **Analog / physical behavior:** model only where a project needs it and has a
+  defensible source or measurement. Keep board-level physical plants (fan airflow,
+  acoustics, thermal response) in their owning simulator rather than inventing them
+  inside the MCU peripheral model.
+
+A firmware boot is a smoke test, not proof of peripheral accuracy. Keep boot, functional,
+timing, waveform, and hardware-comparison evidence distinct in docs and CI. Prefer
+silicon-level shared models over firmware-specific shortcuts. Every new model should
+record the exact chip variant, SDK/framework and version, source references, board
+wiring, supported configuration, known simplifications, and the qtests/firmware checks
+that exercise it. When real hardware is available, retain captures or measurements as
+regression fixtures; when it is not, label the unverified assumptions explicitly.
+
 ## 1. gbagate's boards
 
 | Item | State |
@@ -180,7 +211,7 @@ not substitute a fan thermal or acoustic plant for the MI50 cooling simulator.
 
 | Component | State | Next acceptance |
 |---|---|---|
-| Low-speed LEDC | Patch 0031 adds the low-speed device and qtest on [wip/fan-v1-ledc-pcnt-waveforms](https://github.com/HelaFaye/qemu_esp32/tree/wip/fan-v1-ledc-pcnt-waveforms); [PR #3](https://github.com/HelaFaye/qemu_esp32/pull/3) is draft and CI is pending | Apply the full 31-patch stack, compile QEMU, pass `esp32s3-ledc-test` and the full Espressif QEMU qtest workflow on the current PR head. See [progress.md](progress.md) for exact commit/run IDs and the previous patch-application failure. |
+| Low-speed LEDC | Patch 0031 adds the low-speed device and qtest on [wip/fan-v1-ledc-pcnt-waveforms](https://github.com/HelaFaye/qemu_esp32/tree/wip/fan-v1-ledc-pcnt-waveforms); [PR #3](https://github.com/HelaFaye/qemu_esp32/pull/3) remains draft; latest CI fails while applying patch 0031 | Reproduce and fix the full 31-patch application against the pinned `BASE`; then compile QEMU, pass `esp32s3-ledc-test`, `esp32s3-phy-test` and the full Espressif QEMU qtest workflow. See [progress.md](progress.md) for exact head/run IDs and the unresolved hunk discrepancy. |
 | PCNT | Not implemented; ESP-IDF 5.5.6 register audit completed | Model four units / two channels, signed counters, edge and level actions, limits, reset/pause, watchpoint interrupts and APB-cycle glitch filtering. Extend GPIO-matrix input routing so selected pin levels reach PCNT pulse/control inputs. S3 base: `0x60017000`; 1,000 ns at 80 MHz APB = 80 filter cycles. |
 | Tach signal source | Not implemented | After PCNT and GPIO input routing pass their qtests, add deterministic virtual-time pulses per port with RPM, pulses/revolution, pulse width, stall, dropped edges and seeded jitter; connect through the normal `esp32s3.pin-link` GPIO path. |
 | Firmware integration | Boot smoke only; fan outputs are disabled in the current QEMU check | Run the V1 firmware with outputs enabled after LEDC and PCNT are validated. Check PWM pins, PCNT counts, the independent GPIO timestamp ISR, RPM changes, timeout/recovery and queue-drop behavior. |
