@@ -533,9 +533,11 @@ index 7b96e2f..3f01cfa 100644
      ESP32S3SdrState sdr;                /* The radio's dump engine: raw I/Q */
 +    ESP32S3LEDCState ledc;
      Esp32S3TWAIState twai;
-@@ -605,7 +607,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+@@ -605,9 +607,4 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
  #define ESP32S3_MAC_BLOCK_START        0x60033000
  #define ESP32S3_MAC_BLOCK_WORDS        2048
+-/* LEDC (PWM): kept, so its drivers read back their timers' dividers and resolutions (a
+- * frequency read divides by them); no waveform reaches the pins yet */
 -#define ESP32S3_LEDC_BLOCK_START       0x60019000
 -#define ESP32S3_LEDC_BLOCK_WORDS       64
  static uint32_t esp32s3_ana_block[ESP32S3_ANA_BLOCK_WORDS + ESP32S3_SENS_BLOCK_WORDS +
