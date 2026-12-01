@@ -70,18 +70,8 @@ for PATCH in "$HERE"/*.patch; do
                 "$TMP_PATCH_DIR/other-files.patch" "$TMP_PATCH_DIR/esp32s3.c.diff"
             git -C "$DIR" -c user.name=build -c user.email=build@localhost \
                 am -q "$TMP_PATCH_DIR/other-files.patch"
-            INDEX_LINE=$(grep '^index ' "$TMP_PATCH_DIR/esp32s3.c.diff")
-            OLD_EXPECTED=$(printf '%s\\n' "$INDEX_LINE" | cut -d ' ' -f 2 | cut -d '.' -f 1)
-            OLD_ACTUAL=$(git -C "$DIR" hash-object hw/xtensa/esp32s3.c)
-            case "$OLD_ACTUAL" in
-                "$OLD_EXPECTED"*) ;;
-                *)
-                    echo "error: LEDC SoC preimage mismatch: expected $OLD_EXPECTED, got $OLD_ACTUAL" >&2
-                    exit 1
-                    ;;
-            esac
-            git -C "$DIR" apply --recount --check "$TMP_PATCH_DIR/esp32s3.c.diff"
-            git -C "$DIR" apply --recount "$TMP_PATCH_DIR/esp32s3.c.diff"
+            python3 "$HERE/apply_exact_file_hunks.py" apply \
+                "$TMP_PATCH_DIR/esp32s3.c.diff" "$DIR/hw/xtensa/esp32s3.c"
             git -C "$DIR" add -- hw/xtensa/esp32s3.c
             git -C "$DIR" -c user.name=build -c user.email=build@localhost \
                 commit -q -m "esp32s3: integrate LEDC peripheral"
