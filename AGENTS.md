@@ -76,5 +76,6 @@ This is a QEMU fork adding ESP32-family SoCs, peripheral models, board wiring, r
 - Backport upstream QEMU and Espressif fixes when relevant, and send model fixes upstream where maintainable. Keep local-only models/patches clearly identified and rebases reviewable.
 
 ## Upstream/dependency scope
+Verified GitHub fork metadata: parent repository is `Ebiroll/qemu_esp32`.
 
 Track upstream QEMU and Espressif QEMU/ESP32 model sources independently, alongside ESP-IDF driver expectations and chip technical reference manuals. Model updates require device tests and real-firmware integration.
