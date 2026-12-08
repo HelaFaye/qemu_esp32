@@ -2,7 +2,7 @@
 
 _Last updated: 2026-12-08 (America/Los_Angeles)_
 
-## 2026-12-08 — UART TX on its pin (patch 0035); GPIO validation firmware
+## 2026-12-08 — UART TX (0035) and RMT TX (0036) on their pins; GPIO validation firmware
 
 **Branch:** `claude/determined-cray-ubv8bw` (patches 0032, 0035 and `firmware/gpio-validate` from this workstream; 0033 and 0034 from the I2SPI one)
 
@@ -10,6 +10,7 @@ _Last updated: 2026-12-08 (America/Los_Angeles)_
 
 - **Patch 0032** (earlier): the S3 cores' CCOUNT follows SYSCLK_CONF/CPU_PER_CONF instead of a fixed 40 MHz. Found by `firmware/gpio-validate`: with `-icount 2` every `esp_rom_delay_us()` took 6x its time. Its PLL_FREQ_SEL encoding was the model's inverted one; **0034** corrected it after it broke Arduino 3.3 boots.
 - **Patch 0035**, `esp32s3.uart`: each byte the TX FIFO takes also goes out on U0/U1/U2TXD (GPIO matrix signals 12, 15, 18), bit by bit at the dividers' bit time, in virtual time. TX_DONE and FSM_STATUS.ST_UTX_OUT stay busy until the last stop bit. The chardev path is unchanged. The model's receive-side baud now uses the same dividers (it assumed 40 MHz). GPIO43 (U0TXD after reset) now idles high; `esp32s3-gpio-test` updated for it.
+- **Patch 0036**, `esp32s3.rmt`: the TX channels' symbols on RMT_SIG_OUTn (GPIO matrix 81 + n), each level at its time on the channel's own clock, the idle level, TX_STOP. The tick now includes the group clock divider (RMT_SYS_CONF); ESP-IDF's 10 MHz resolution had run 8 times fast. The carrier is not modelled (envelope only, logged).
 - **`firmware/gpio-validate`** prints its pin map at boot (analyzer channel = firmware GPIO); `capture.py --icount` runs `sleep=off`.
 
 ### Verified (locally, this session)
@@ -17,6 +18,7 @@ _Last updated: 2026-12-08 (America/Los_Angeles)_
 - The 35-patch series applies to BASE 7411393 and builds; every S3 qtest passes (intmatrix, gpio, gpspi, spi-devices, i2c, i2c-devices, sx1262, usb-serial-jtag, brownout, phy, lcd-cam, wifi, rmt, mmu, sdr, i2spi, clock, uart-wire) and `esp-periph-test`, `esp-spi-test`.
 - `esp32s3-uart-wire-test`: every TXD edge within 1 ns of the expected time for 8N1 at 1 Mbaud, 7E1.5 at 115200 (fractional divider), TXD_INV.
 - `gpio-validate` (ESP-IDF 5.5.6) in QEMU, `--icount 2`: GPIO8 decodes to `55 55 48 69` at 115200 (8.68 us bits) and 1 Mbaud (1.00 us); delays 1.19/10.19/100.19/1000.24 us; sync 5.19 us.
+- 0036: `esp32s3-rmt-test` (4 cases, the pin to the ns at a 100 ns tick) and every S3 qtest pass; `gpio-validate`'s RMT segment on GPIO7 decodes to `0x123456` (400/800 ns highs, 1.3 us bits).
 - gbagate devkit gate image (`firmware/gbagate/COMMIT`): its `qemu/accurate_boot.py` passes every check.
 
 ### CI evidence (commit 76b199e)
@@ -36,7 +38,7 @@ _Last updated: 2026-12-08 (America/Los_Angeles)_
 ### Next
 
 1. Real SuperMini capture of `gpio-validate` (PulseView, 24 MHz, D0 rising), then `la/la.py compare` and `fit` against the emulated one.
-2. Waveforms on pins for RMT, LEDC, GP-SPI SCLK/MOSI and I2C (plan section 4), each with a VCD qtest like `esp32s3-uart-wire-test`.
+2. Waveforms on pins for LEDC, GP-SPI SCLK/MOSI and I2C (plan section 4), each with a VCD qtest like `esp32s3-uart-wire-test`.
 
 ## 2026-11-30 — Fan-array I2SPI READY selector model
 

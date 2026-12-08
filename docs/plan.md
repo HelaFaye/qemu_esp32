@@ -155,7 +155,7 @@ records pads in virtual time; PulseView opens its captures.
 | I2C SCL/SDA | No | Start, bits, ACK, stop at the configured SCL timing |
 | UART TX (RX in) | TX: yes (0035), at the dividers' bit time; TX_DONE waits for the last stop bit | RX from a pin; TX_IDLE_NUM's gap |
 | LEDC | No | PWM from timer, divider, duty, fades |
-| RMT | No (decoded only) | Symbols' levels and durations on the channel's pin |
+| RMT | TX: yes (0036), each symbol's levels at the group and channel clocks' tick; idle level, TX_STOP | The carrier; RX from a pin |
 | Button and encoder inputs | Yes (edges 2 ms apart, settable) | |
 
 Each becomes waveform-accurate with a qtest that checks its edges in a VCD.
@@ -208,6 +208,9 @@ Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays 
   read back an impossible 240 MHz on a 320 MHz PLL and aborted at boot. 0034 fixed it.
 - **UART1 TX** (segment 6) now reaches GPIO8: `55 55 48 69` at 115200 (8.68 us bits) and at
   1 Mbaud (1.00 us), decoded from the emulated capture.
+- **RMT** (segment 5) now reaches GPIO7: the WS2812 frame decodes to `0x123456`, highs
+  400 and 800 ns, 1.3 us a bit. The model's tick had ignored the group clock divider: ESP-IDF's
+  10 MHz resolution ran 8 times fast (0036).
 - **Run with `-icount shift=N,sleep=off`** for waveforms. With the default `sleep=on`, idle
   virtual time follows the host clock: a model's timer wakes tens of us late and its edges
   come out late and bunched (UART bits 24 us apart instead of 8.68). `capture.py --icount`
