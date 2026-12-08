@@ -92,6 +92,53 @@ jobs:
           name: meshcore-bare-logs
           path: ${{ runner.temp }}/mcb/*run*
 
+  gpio-validate:
+    # The GPIO validation firmware (ESP32-S3 SuperMini, e.g. HW-747 V0.0.2 / ESP32-S3FH4R2):
+    # the image to flash on the real board is an artifact; its emulated capture is another,
+    # to compare with the board's in PulseView (firmware/gpio-validate/README.md).
+    needs: qemu
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq libglib2.0-0 libpixman-1-0 libgcrypt20 libslirp0 >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: qemu-xtensa
+          path: ${{ runner.temp }}/qemu
+      - name: Build
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          firmware/gpio-validate/build.sh "$RUNNER_TEMP/gpv"
+          cp firmware/gpio-validate/README.md "$RUNNER_TEMP/gpv/"
+          cat "$RUNNER_TEMP/gpv/SHA256SUMS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpio-validate-firmware
+          path: |
+            ${{ runner.temp }}/gpv/flash.bin
+            ${{ runner.temp }}/gpv/gpio-validate.elf
+            ${{ runner.temp }}/gpv/parts
+            ${{ runner.temp }}/gpv/SHA256SUMS
+            ${{ runner.temp }}/gpv/README.md
+      - name: The emulated capture
+        shell: bash
+        env:
+          QEMU_XTENSA: ${{ runner.temp }}/qemu/qemu-system-xtensa
+          QEMU_BIOS: ${{ runner.temp }}/qemu/bios
+        run: |
+          chmod +x "$QEMU_XTENSA"
+          python3 firmware/gpio-validate/capture.py "$RUNNER_TEMP/gpv/flash.bin" "$RUNNER_TEMP/gpv/run" --icount 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpio-validate-emulated
+          path: ${{ runner.temp }}/gpv/run
+
   gbagate:
     needs: qemu
     runs-on: ubuntu-24.04

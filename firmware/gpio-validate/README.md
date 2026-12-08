@@ -29,14 +29,41 @@ second.
 
 ## Capturing the real board
 
+**The image.** CI builds it (`.github/workflows/firmware.yml`, job `gpio-validate`; artifact
+`gpio-validate-firmware`), or build it yourself:
+
 ```sh
-. $IDF_PATH/export.sh
+. $IDF_PATH/export.sh                       # ESP-IDF v5.5.6
 firmware/gpio-validate/build.sh out
-esptool.py --chip esp32s3 write_flash 0x0 out/flash.bin
 ```
 
-PulseView: your analyzer at **24 MHz**, at least 30 ms (one pass takes about 15 ms),
-trigger on **D0 rising**. Run, then File > Save as `real.sr`.
+`flash.bin` is the whole 4 MB image (bootloader at 0x0, partition table at 0x8000, app at
+0x10000; DIO, 80 MHz); `parts/` has the three with `flash_args`; `SHA256SUMS` their hashes.
+It doesn't use PSRAM. Checked for the SuperMini HW-747 V0.0.2 (ESP32-S3FH4R2: 4 MB Quad-SPI
+flash, 2 MB Quad-SPI PSRAM; pinout: HelaFaye/AllTheFish
+`hardware/boards/hw-747-v0.0.2/pinout.json`): GPIO1-10 are all on its outer header (1-7 on
+the left side with USB-C at the top, 8-13 on the right).
+
+**Flashing.** Plug in the USB-C. If the port doesn't appear, hold BOOT (GPIO0), press and
+release RESET, then release BOOT. Then:
+
+```sh
+esptool.py --chip esp32s3 write_flash 0x0 flash.bin
+# or, the parts: cd parts && esptool.py --chip esp32s3 write_flash @flash_args
+```
+
+(or Espressif's web flasher, https://espressif.github.io/esptool-js/, with `flash.bin` at
+0x0.) Press RESET to run it. Its console is the USB-C port (USB Serial/JTAG): at 115200 or
+any rate, it prints the pin map, then `gpio-validate: pass N` and `pass N done` every
+second.
+
+**The HW-747's cautions** (from its pinout): GPIO3 is a strapping pin. The analyzer's inputs
+are high-impedance, so leave nothing on it that drives or pulls it at reset. GPIO1-10 are
+3.3 V and not 5 V tolerant; connect the analyzer's ground to GND, and leave 5V and 3V3
+unconnected unless the I2C pull-ups below need 3V3. The board's WS2812 (GPIO48) isn't used.
+
+**Capturing.** PulseView: your analyzer at **24 MHz**, at least 30 ms (one pass takes about
+15 ms), trigger on **D0 rising**. Run, then File > Save as `real.sr`.
 
 ## Capturing the emulated board
 
@@ -71,7 +98,6 @@ sigrok's decoders check the content on both captures:
 
 ## What the emulator puts on the pins today
 
-Segments 1, 2, 3 and 9 (GPIO writes, delays, interrupts, pulls and open drain), and
-segment 6's UART1 TX (patch 0035). The other peripherals' pins (LEDC, RMT, SPI's clock and
-data, I2C) come as each gets waveforms; until then those channels show only the GPIO
-writes around them, and `compare` says so.
+All nine segments: GPIO writes, delays, interrupts, pulls and open drain, and the
+peripherals' pins (UART TX 0035, RMT 0036, LEDC 0037, SPI 0038, I2C 0039). SPI's and I2C's
+clock and data are drawn while the analyzer records them, which `capture.py` does.

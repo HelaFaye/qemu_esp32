@@ -42,6 +42,13 @@ _Last updated: 2026-12-08 (America/Los_Angeles)_
 - t-deck, t-display-s3, meshcore-bare and wifi-start were not re-run locally (no PlatformIO here); the Firmware in QEMU run above covers them.
 - UART: TX_IDLE_NUM's gap between bytes, RTS/DTR, IrDA and RXD from a pin are not modelled.
 
+### The real-board image
+
+CI's `gpio-validate` job (Firmware in QEMU) builds the image with ESP-IDF v5.5.6 for the
+SuperMini HW-747 V0.0.2 (ESP32-S3FH4R2) and uploads it (`gpio-validate-firmware`: the merged
+4 MB `flash.bin`, the parts with `flash_args`, `SHA256SUMS`) with the emulated capture
+(`gpio-validate-emulated`). Not yet run on the board.
+
 ### Next
 
 1. Real SuperMini capture of `gpio-validate` (PulseView, 24 MHz, D0 rising), then `la/la.py compare` and `fit` against the emulated one.
