@@ -153,7 +153,7 @@ records pads in virtual time; PulseView opens its captures.
 | GP-SPI chip selects, LCD_CAM CS and D/C | Yes | |
 | GP-SPI SCLK, MOSI (MISO in) | No: bytes move at bus level | Edges from the clock divider and mode, per bit |
 | I2C SCL/SDA | No | Start, bits, ACK, stop at the configured SCL timing |
-| UART TX (RX in) | No | Bits at the baud divider |
+| UART TX (RX in) | TX: yes (0035), at the dividers' bit time; TX_DONE waits for the last stop bit | RX from a pin; TX_IDLE_NUM's gap |
 | LEDC | No | PWM from timer, divider, duty, fades |
 | RMT | No (decoded only) | Symbols' levels and durations on the channel's pin |
 | Button and encoder inputs | Yes (edges 2 ms apart, settable) | |
@@ -204,3 +204,11 @@ Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays 
 - **Interrupt latency** (GPIO4 to the ISR's GPIO5): about 1 us with `-icount 2`.
 - **The toggle burst's** shortest edge is 12 ns (3 instructions at 4 ns); the real board's
   GPIO writes go through the APB and will be slower: the first number `fit` should give.
+- **0032's PLL_FREQ_SEL was inverted** (the model's constants, 0 for 480 MHz): Arduino 3.3
+  read back an impossible 240 MHz on a 320 MHz PLL and aborted at boot. 0034 fixed it.
+- **UART1 TX** (segment 6) now reaches GPIO8: `55 55 48 69` at 115200 (8.68 us bits) and at
+  1 Mbaud (1.00 us), decoded from the emulated capture.
+- **Run with `-icount shift=N,sleep=off`** for waveforms. With the default `sleep=on`, idle
+  virtual time follows the host clock: a model's timer wakes tens of us late and its edges
+  come out late and bunched (UART bits 24 us apart instead of 8.68). `capture.py --icount`
+  passes `sleep=off`.

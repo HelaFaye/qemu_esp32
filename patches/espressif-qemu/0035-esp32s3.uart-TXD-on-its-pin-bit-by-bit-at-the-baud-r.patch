@@ -1,0 +1,699 @@
+From 40a5db0cc4789f3a720825f56f76e1f31a94d6a2 Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
+Date: Tue, 8 Dec 2026 02:32:13 +0000
+Subject: [PATCH 35/35] esp32s3.uart: TXD on its pin, bit by bit at the baud rate
+
+The UARTs' TX FIFO still hands each byte to the chardev at once. Each
+byte now also goes to a queue that a virtual-clock timer sends on a "txd"
+line, which the SoC connects to the GPIO matrix's U0TXD/U1TXD/U2TXD
+signals (12, 15, 18; idle high): the start bit, 5-8 data bits LSB first,
+even or odd parity, 1, 1.5 or 2 stop bits, TXD_INV and TXD_BRK. The bit
+time comes from the dividers: the source (APB_CLK from the clock
+device, RC_FAST or XTAL; CLK_CONF, reset value XTAL / 2), SCLK_DIV_NUM
+and DIV_A/B, CLKDIV and CLKDIV_FRAG. Each byte keeps the format and bit
+time it was written with. The model's baud rate for the receive side
+now comes from the same dividers (it assumed 40 MHz).
+
+The transmitter is busy until the last stop bit is out: TX_DONE waits
+(a tx_wire_busy flag in the ESP32 UART, false on the ESP32) and
+FSM_STATUS.ST_UTX_OUT reads non-zero, so ESP-IDF's uart_wait_tx_done()
+waits for the wire, as on the chip. The wire queue holds 4096 bytes;
+beyond that bytes are left off the wire (wire-dropped counts them). The
+gap between bytes (TX_IDLE_NUM) isn't modelled.
+
+esp32s3-uart-wire-test: 8N1 at 1 Mbaud, 7E1.5 at 115200 from a
+fractional divider with the format and rate changed while it sends,
+TXD_INV; every edge within 1 ns, TX_DONE and FSM_STATUS until the last
+stop bit. esp32s3-gpio-test: GPIO43 (U0TXD after reset) now reads high.
+---
+ hw/char/esp32_uart.c                 |   2 +-
+ hw/char/esp32s3_uart.c               | 206 +++++++++++++++++++++++++++
+ hw/xtensa/esp32s3.c                  |   9 ++
+ hw/xtensa/esp32s3_clk.c              |   8 ++
+ include/hw/char/esp32_uart.h         |   2 +
+ include/hw/char/esp32s3_uart.h       |  36 +++++
+ include/hw/xtensa/esp32s3_clk.h      |   3 +
+ tests/qtest/esp32s3-gpio-test.c      |   6 +-
+ tests/qtest/esp32s3-uart-wire-test.c | 204 ++++++++++++++++++++++++++
+ tests/qtest/meson.build              |   2 +-
+ 10 files changed, 473 insertions(+), 5 deletions(-)
+ create mode 100644 tests/qtest/esp32s3-uart-wire-test.c
+
+diff --git a/hw/char/esp32_uart.c b/hw/char/esp32_uart.c
+index 103cd02..e15f133 100644
+--- a/hw/char/esp32_uart.c
++++ b/hw/char/esp32_uart.c
+@@ -36,7 +36,7 @@ void esp32_uart_update_irq(ESP32UARTState *s)
+ 
+     uint32_t tx_empty_raw = (fifo8_num_used(&s->tx_fifo) <= s->tx_empty_threshold);
+     uint32_t rx_full_raw = (s->rx_cnt >= s->rx_full_threshold);
+-    uint32_t tx_done_raw = (fifo8_num_used(&s->tx_fifo) == 0);
++    uint32_t tx_done_raw = (fifo8_num_used(&s->tx_fifo) == 0) && !s->tx_wire_busy;
+     uint32_t rxfifo_tout_raw = (s->rxfifo_tout) ? 1 : 0;
+     uint32_t rxfifo_ovf_raw = (s->rxfifo_ovf) ? 1 : 0;
+ 
+diff --git a/hw/char/esp32s3_uart.c b/hw/char/esp32s3_uart.c
+index c231f2c..730ccb1 100644
+--- a/hw/char/esp32s3_uart.c
++++ b/hw/char/esp32s3_uart.c
+@@ -18,10 +18,163 @@
+ #include "hw/irq.h"
+ #include "hw/char/esp32s3_uart.h"
+ #include "hw/misc/esp32s3_rtc_cntl.h"
++#include "qemu/timer.h"
++#include "qemu/log.h"
+ 
+ #define ESP32_UART_AUTOBAUD A_UART_AUTOBAUD
+ #define ESP32_UART_CONF1    A_UART_CONF1
+ 
++/*
++ * The TXD wire. The FIFO still hands each byte to the chardev at once; the byte also
++ * goes into a queue that a timer sends bit by bit, on the virtual clock, on the "txd"
++ * line (the GPIO matrix's UnTXD_OUT signal): the start bit, the data LSB first, the
++ * parity bit, the stop bits (1, 1.5 or 2), at the baud rate the dividers give. Each
++ * byte keeps the format and bit time it was written with. TX_DONE waits for the
++ * wire to be idle, as on the chip, so a driver's wait for the end of a transmission
++ * waits for its last stop bit. The idle gap between bytes (TX_IDLE_NUM) isn't
++ * modelled.
++ */
++static uint64_t uart_sclk_hz(ESP32S3UARTState *s)
++{
++    switch (FIELD_EX32(s->clk_conf, ESP32S3_UART_CLK_CONF, SCLK_SEL)) {
++    case 2:
++        return ESP32S3_RC_FAST_HZ;
++    case 3:
++        return 40000000;
++    default:        /* 1: APB_CLK (0 is reserved) */
++        return s->clock ? esp32s3_clock_apb_hz(s->clock) : 80000000;
++    }
++}
++
++/* One bit, in picoseconds: sclk / (DIV_NUM + 1 + DIV_B / DIV_A) / (CLKDIV + FRAG / 16) */
++static uint64_t uart_bit_ps(ESP32S3UARTState *s)
++{
++    const uint32_t clkdiv = s->parent.reg[R_UART_CLKDIV];
++    const double div = (double)(clkdiv & 0xfff) + FIELD_EX32(clkdiv, UART_CLKDIV, CLKDIV_FRAG) / 16.0;
++    const uint32_t a = FIELD_EX32(s->clk_conf, ESP32S3_UART_CLK_CONF, SCLK_DIV_A);
++    const uint32_t b = FIELD_EX32(s->clk_conf, ESP32S3_UART_CLK_CONF, SCLK_DIV_B);
++    double pre = FIELD_EX32(s->clk_conf, ESP32S3_UART_CLK_CONF, SCLK_DIV_NUM) + 1;
++    if (a) {
++        pre += (double)b / a;
++    }
++    if (div < 1.0) {
++        return 0;
++    }
++    return (uint64_t)(1e12 * pre * div / uart_sclk_hz(s) + 0.5);
++}
++
++static void uart_update_baud(ESP32S3UARTState *s)
++{
++    const uint64_t ps = uart_bit_ps(s);
++    if (ps) {
++        s->parent.baud_rate = (unsigned)(1e12 / ps + 0.5);
++    }
++}
++
++static void wire_set(ESP32S3UARTState *s, bool level)
++{
++    const uint32_t conf0 = s->parent.reg[R_ESP32S3_UART_CONF0];
++    bool out = level;
++    s->wire_level = level;
++    if (FIELD_EX32(conf0, ESP32S3_UART_CONF0, TXD_BRK)) {
++        out = 0;
++    }
++    if (FIELD_EX32(conf0, ESP32S3_UART_CONF0, TXD_INV)) {
++        out = !out;
++    }
++    qemu_set_irq(s->txd, out);
++}
++
++static bool wire_level_at(const ESP32S3UARTWireByte *b, uint32_t half)
++{
++    return half / 2 < b->nbits ? (b->frame >> (half / 2)) & 1 : 1;
++}
++
++static int64_t wire_time(const ESP32S3UARTState *s, const ESP32S3UARTWireByte *b, uint32_t half)
++{
++    return s->wire_start + (int64_t)(half * b->bit_ps / 2000);
++}
++
++/* Put on the wire everything due by now; the timer for the next change */
++static void wire_run(ESP32S3UARTState *s)
++{
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    while (s->wire_cnt) {
++        const ESP32S3UARTWireByte *b = &s->wire[s->wire_rd];
++        const uint32_t total = 2 * b->nbits + b->stop_halves;
++        while (s->wire_half < total) {
++            const int64_t t = wire_time(s, b, s->wire_half);
++            if (t > now) {
++                timer_mod(&s->wire_timer, t);
++                return;
++            }
++            const bool level = wire_level_at(b, s->wire_half);
++            wire_set(s, level);
++            do {
++                s->wire_half++;
++            } while (s->wire_half < total && wire_level_at(b, s->wire_half) == level);
++        }
++        const int64_t end = wire_time(s, b, total);
++        if (end > now) {
++            timer_mod(&s->wire_timer, end);
++            return;
++        }
++        s->wire_start = end;
++        s->wire_half = 0;
++        s->wire_rd = (s->wire_rd + 1) % ESP32S3_UART_WIRE_LEN;
++        s->wire_cnt--;
++    }
++    wire_set(s, 1);
++    if (s->parent.tx_wire_busy) {
++        s->parent.tx_wire_busy = false;
++        esp32_uart_update_irq(&s->parent);
++    }
++}
++
++static void wire_timer_cb(void *opaque)
++{
++    wire_run(ESP32S3_UART(opaque));
++}
++
++static void wire_push(ESP32S3UARTState *s, uint8_t byte)
++{
++    const uint32_t conf0 = s->parent.reg[R_ESP32S3_UART_CONF0];
++    const uint32_t data_bits = 5 + FIELD_EX32(conf0, ESP32S3_UART_CONF0, BIT_NUM);
++    const uint32_t stop = FIELD_EX32(conf0, ESP32S3_UART_CONF0, STOP_BIT_NUM);
++    ESP32S3UARTWireByte b = {
++        .bit_ps = uart_bit_ps(s),
++        .stop_halves = stop == 2 ? 3 : stop == 3 ? 4 : 2,
++    };
++    if (!b.bit_ps) {
++        return;
++    }
++    if (s->wire_cnt == ESP32S3_UART_WIRE_LEN) {
++        if (!s->wire_dropped++) {
++            qemu_log_mask(LOG_UNIMP, "esp32s3.uart: the TXD wire is %u bytes behind; "
++                          "bytes are left off it (the chardev still gets them)\n",
++                          ESP32S3_UART_WIRE_LEN);
++        }
++        return;
++    }
++    const uint32_t data = byte & ((1u << data_bits) - 1);
++    b.frame = data << 1;                        /* bit 0: the start bit, 0 */
++    b.nbits = 1 + data_bits;
++    if (FIELD_EX32(conf0, ESP32S3_UART_CONF0, PARITY_EN)) {
++        const uint32_t odd = FIELD_EX32(conf0, ESP32S3_UART_CONF0, PARITY);
++        b.frame |= ((ctpop32(data) & 1) ^ odd) << b.nbits;
++        b.nbits++;
++    }
++    if (!s->wire_cnt) {
++        s->wire_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        s->wire_half = 0;
++    }
++    s->wire[(s->wire_rd + s->wire_cnt) % ESP32S3_UART_WIRE_LEN] = b;
++    s->wire_cnt++;
++    s->parent.tx_wire_busy = true;
++    wire_run(s);
++}
++
+ static uint64_t esp32s3_uart_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     ESP32S3UARTClass *class = ESP32S3_UART_GET_CLASS(opaque);
+@@ -30,6 +183,15 @@ static uint64_t esp32s3_uart_read(void *opaque, hwaddr addr, unsigned int size)
+ 
+     switch (addr)
+     {
++    case A_ESP32S3_UART_CLK_CONF:
++        r = s->clk_conf;
++        break;
++
++    case A_ESP32S3_UART_FSM_STATUS:
++        /* The transmitter's state: idle (0) once the wire's last stop bit is out */
++        r = FIELD_DP32(0, ESP32S3_UART_FSM_STATUS, ST_UTX_OUT, s->parent.tx_wire_busy ? 2 : 0);
++        break;
++
+     case A_ESP32S3_UART_CONF1:
+         /* Return the mirrored conf1 */
+         r = s->conf1;
+@@ -54,12 +216,32 @@ static void esp32s3_uart_write(void *opaque, hwaddr addr,
+      * the translation here. */
+     switch (addr) {
+ 
++        case A_UART_FIFO: {
++            const bool room = fifo8_num_free(&s->parent.tx_fifo) > 0;
++            class->parent_uart_write(opaque, addr, value, size);
++            if (room) {
++                wire_push(s, value & 0xff);
++            }
++            break;
++        }
++
++        case A_UART_CLKDIV:
++            class->parent_uart_write(opaque, addr, value, size);
++            uart_update_baud(s);
++            break;
++
++        case A_ESP32S3_UART_CLK_CONF:
++            s->clk_conf = value;
++            uart_update_baud(s);
++            break;
++
+         case A_ESP32S3_UART_CONF0:
+             /* On the S3, AUTOBAUD is part of CONF0 register, but on the ESP32, it has its own
+              * register, poke that register instead */
+             autobaud = FIELD_EX32(value, ESP32S3_UART_CONF0, AUTOBAUD_EN) ? 1 : 0;
+             class->parent_uart_write(opaque, ESP32_UART_AUTOBAUD, autobaud, sizeof(uint32_t));
+             class->parent_uart_write(opaque, addr, value, size);
++            wire_set(s, s->wire_level);     /* TXD_INV and TXD_BRK act at once */
+             break;
+ 
+         case A_ESP32S3_UART_MEM_CONF:
+@@ -95,10 +277,32 @@ static void esp32s3_uart_realize(DeviceState *dev, Error **errp)
+ }
+ 
+ 
++static void esp32s3_uart_reset_hold(Object *obj, ResetType type)
++{
++    ESP32S3UARTState *s = ESP32S3_UART(obj);
++    ESP32S3UARTClass *class = ESP32S3_UART_GET_CLASS(obj);
++
++    if (class->parent_phases.hold) {
++        class->parent_phases.hold(obj, type);
++    }
++    timer_del(&s->wire_timer);
++    s->wire_rd = s->wire_cnt = s->wire_half = 0;
++    s->parent.tx_wire_busy = false;
++    s->clk_conf = 0x03701000;           /* XTAL / 2, the chip's reset value */
++    uart_update_baud(s);
++    wire_set(s, 1);
++}
++
+ static void esp32s3_uart_init(Object *obj)
+ {
+     /* No need to call parent's class function, this is done automatically by the QOM, even before
+      * calling the current function. */
++    ESP32S3UARTState *s = ESP32S3_UART(obj);
++
++    timer_init_ns(&s->wire_timer, QEMU_CLOCK_VIRTUAL, wire_timer_cb, s);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->txd, ESP32S3_UART_TXD, 1);
++    s->wire_level = 1;
++    object_property_add_uint32_ptr(obj, "wire-dropped", &s->wire_dropped, OBJ_PROP_FLAG_READ);
+ }
+ 
+ 
+@@ -113,6 +317,8 @@ static void esp32s3_uart_class_init(ObjectClass *klass, void *data)
+      * After doing this, it will be necessary for our function, esp32s3_uart_realize,
+      * to manually call the parent's one. */
+     device_class_set_parent_realize(dc, esp32s3_uart_realize, &esp32s3->parent_realize);
++    resettable_class_set_parent_phases(RESETTABLE_CLASS(klass), NULL, esp32s3_uart_reset_hold,
++                                       NULL, &esp32s3->parent_phases);
+ 
+     /* Override the UART operations functions */
+     esp32s3->parent_uart_write = esp32->uart_write;
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index da122be..a9b1a40 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -1133,6 +1133,15 @@ static void esp32s3_machine_init(MachineState *machine)
+         }
+     }
+ 
++    /* The UARTs' TXD lines: GPIO matrix signals U0TXD 12, U1TXD 15, U2TXD 18 (idle high) */
++    for (int i = 0; i < ESP32S3_UART_COUNT; i++) {
++        static const int txd_sig[] = { 12, 15, 18 };
++        qemu_irq sig = qdev_get_gpio_in_named(DEVICE(&ss->gpio), ESP32S3_GPIO_SIG_OUT, txd_sig[i]);
++        ss->uart[i].clock = &ss->clock;
++        qdev_connect_gpio_out_named(DEVICE(&ss->uart[i]), ESP32S3_UART_TXD, 0, sig);
++        qemu_set_irq(sig, 1);
++    }
++
+     /* LCD_CAM: its CS and D/C are GPIO matrix signals (LCD_CS_IDX 132, LCD_DC_IDX 153) */
+     {
+         ss->lcd_cam.gdma = ESP_GDMA(&ss->gdma);
+diff --git a/hw/xtensa/esp32s3_clk.c b/hw/xtensa/esp32s3_clk.c
+index eb9efb5..4827c70 100644
+--- a/hw/xtensa/esp32s3_clk.c
++++ b/hw/xtensa/esp32s3_clk.c
+@@ -153,6 +153,14 @@ uint32_t esp32s3_clock_cpu_hz(ESP32S3ClockState *s)
+     }
+ }
+ 
++uint32_t esp32s3_clock_apb_hz(ESP32S3ClockState *s)
++{
++    if (FIELD_EX32(s->sysclk, SYSTEM_SYSCLK_CONF, SOC_CLK_SEL) == ESP32S3_CLK_SEL_PLL) {
++        return 80000000;
++    }
++    return esp32s3_clock_cpu_hz(s);
++}
++
+ static const MemoryRegionOps esp32s3_clock_ops = {
+     .read =  esp32s3_clock_read,
+     .write = esp32s3_clock_write,
+diff --git a/include/hw/char/esp32_uart.h b/include/hw/char/esp32_uart.h
+index 958c100..145fcbe 100644
+--- a/include/hw/char/esp32_uart.h
++++ b/include/hw/char/esp32_uart.h
+@@ -117,6 +117,8 @@ typedef struct ESPUARTState {
+     /* Threshold, in bytes, for a full RX FIFO and an empty TX FIFO respectively */
+     uint32_t tx_empty_threshold;
+     uint32_t rx_full_threshold;
++    /* Bytes the FIFO handed on are still leaving on the TXD wire: TX_DONE waits */
++    bool tx_wire_busy;
+ } ESP32UARTState;
+ 
+ typedef struct ESPUARTClass {
+diff --git a/include/hw/char/esp32s3_uart.h b/include/hw/char/esp32s3_uart.h
+index de409fa..1926d4f 100644
+--- a/include/hw/char/esp32s3_uart.h
++++ b/include/hw/char/esp32s3_uart.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "esp32_uart.h"
++#include "hw/xtensa/esp32s3_clk.h"
+ 
+ 
+ #define TYPE_ESP32S3_UART "esp32s3_soc.uart"
+@@ -15,10 +16,34 @@
+  * For example, it can be used to convert an ObjectClass to a ESP32S3UARTClass*/
+ #define ESP32S3_UART_CLASS(klass) OBJECT_CLASS_CHECK(ESP32S3UARTClass, klass, TYPE_ESP32S3_UART)
+ 
++/* Output GPIO: the TXD line, to the GPIO matrix (UnTXD_OUT_IDX) */
++#define ESP32S3_UART_TXD        "txd"
++#define ESP32S3_UART_WIRE_LEN   4096    /* bytes queued for the wire */
++
++/* A byte on the wire, with the format and bit time it was written with */
++typedef struct ESP32S3UARTWireByte {
++    uint64_t bit_ps;        /* one bit, in picoseconds */
++    uint16_t frame;         /* the frame's levels, LSB first: start, data, parity */
++    uint8_t  nbits;         /* bits in frame (start + data + parity) */
++    uint8_t  stop_halves;   /* the stop bits, in half bits: 2, 3 or 4 */
++} ESP32S3UARTWireByte;
++
+ typedef struct ESP32S3UARTState {
+     ESP32UARTState parent;
+ 
+     uint32_t conf1;
++    uint32_t clk_conf;
++    ESP32S3ClockState *clock;   /* for APB_CLK; NULL: 80 MHz */
++
++    /* The TXD wire: what the FIFO handed on, sent bit by bit in virtual time */
++    qemu_irq txd;
++    QEMUTimer wire_timer;
++    ESP32S3UARTWireByte wire[ESP32S3_UART_WIRE_LEN];
++    uint32_t wire_rd, wire_cnt;
++    int64_t wire_start;     /* when the byte at wire_rd started (ns) */
++    uint32_t wire_half;     /* the half bit of that byte now on the wire */
++    bool wire_level;        /* the level before TXD_INV */
++    uint32_t wire_dropped;  /* bytes the wire queue had no room for */
+ } ESP32S3UARTState;
+ 
+ typedef struct ESP32S3UARTClass {
+@@ -28,6 +53,7 @@ typedef struct ESP32S3UARTClass {
+      * by device_class_set_parent_* functions. They can then be called in the
+      * respective class methods: realize. */
+     DeviceRealize parent_realize;
++    ResettablePhases parent_phases;
+ 
+     /* Virtual attributes/methods overriden */
+     void (*parent_uart_write)(void *opaque, hwaddr addr, uint64_t value, unsigned int size);
+@@ -76,6 +102,16 @@ REG32(ESP32S3_UART_CONF1, 0x24)
+     FIELD(ESP32S3_UART_CONF1, TXFIFO_EMPTY_THRHD, 10, 10)
+     FIELD(ESP32S3_UART_CONF1, RXFIFO_FULL_THRHD, 0, 10)
+ 
++REG32(ESP32S3_UART_FSM_STATUS, 0x6c)
++    FIELD(ESP32S3_UART_FSM_STATUS, ST_UTX_OUT, 4, 4)
++    FIELD(ESP32S3_UART_FSM_STATUS, ST_URX_OUT, 0, 4)
++
++REG32(ESP32S3_UART_CLK_CONF, 0x78)
++    FIELD(ESP32S3_UART_CLK_CONF, SCLK_SEL, 20, 2)
++    FIELD(ESP32S3_UART_CLK_CONF, SCLK_DIV_NUM, 12, 8)
++    FIELD(ESP32S3_UART_CLK_CONF, SCLK_DIV_A, 6, 6)
++    FIELD(ESP32S3_UART_CLK_CONF, SCLK_DIV_B, 0, 6)
++
+ REG32(ESP32S3_UART_MEM_CONF, 0x60)
+     FIELD(ESP32S3_UART_MEM_CONF, MEM_FORCE_PU, 28, 1)
+     FIELD(ESP32S3_UART_MEM_CONF, MEM_FORCE_PD, 27, 1)
+diff --git a/include/hw/xtensa/esp32s3_clk.h b/include/hw/xtensa/esp32s3_clk.h
+index 938064e..88a203a 100644
+--- a/include/hw/xtensa/esp32s3_clk.h
++++ b/include/hw/xtensa/esp32s3_clk.h
+@@ -79,6 +79,9 @@ typedef struct ESP32S3ClockState {
+ /* The CPU clock that SYSCLK_CONF and CPU_PER_CONF select, in Hz */
+ uint32_t esp32s3_clock_cpu_hz(ESP32S3ClockState *s);
+ 
++/* APB_CLK: 80 MHz from the PLL, else the CPU clock */
++uint32_t esp32s3_clock_apb_hz(ESP32S3ClockState *s);
++
+ typedef struct ESP32S3ClockClass {
+     SysBusDeviceClass parent_class;
+     /* Virtual methods */
+diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
+index fb8afe9..20adbc7 100644
+--- a/tests/qtest/esp32s3-gpio-test.c
++++ b/tests/qtest/esp32s3-gpio-test.c
+@@ -85,14 +85,14 @@ static void test_output_loopback(void)
+     qtest_writel(qts, OUT_W1TC, BIT(4));
+     g_assert_cmphex(qtest_readl(qts, IN) & BIT(4), ==, 0);
+ 
+-    /* Pins 32-48 */
++    /* Pins 32-48 (GPIO43 is U0TXD after reset, its function 0: idle high) */
+     qtest_writel(qts, ENABLE1_W1TS, BIT(48 - 32));
+     qtest_writel(qts, OUT1_W1TS, BIT(48 - 32));
+-    g_assert_cmphex(qtest_readl(qts, IN1), ==, BIT(48 - 32));
++    g_assert_cmphex(qtest_readl(qts, IN1), ==, BIT(48 - 32) | BIT(43 - 32));
+ 
+     /* The input disabled in the IO_MUX reads 0 */
+     qtest_writel(qts, IOMUX(48), 0);
+-    g_assert_cmphex(qtest_readl(qts, IN1), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, IN1), ==, BIT(43 - 32));
+     qtest_quit(qts);
+ }
+ 
+diff --git a/tests/qtest/esp32s3-uart-wire-test.c b/tests/qtest/esp32s3-uart-wire-test.c
+new file mode 100644
+index 0000000..5ba9d33
+--- /dev/null
++++ b/tests/qtest/esp32s3-uart-wire-test.c
+@@ -0,0 +1,204 @@
++/*
++ * QTest for the ESP32-S3 UARTs' TXD wire: what is written to the TX FIFO leaves on the
++ * pin the GPIO matrix gives UnTXD, bit by bit at the baud rate the dividers set (the
++ * logic analyzer records it): start bit, data LSB first, parity, stop bits. The
++ * transmitter reads busy (FSM_STATUS) and TX_DONE stays low until the last stop bit.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "libqtest.h"
++
++#define GPIO            0x60004000
++#define OUT_SEL(n)      (GPIO + 0x554 + 4 * (n))
++#define U1TXD_OUT_IDX   15
++
++#define UART1           0x60010000
++#define FIFO            (UART1 + 0x00)
++#define INT_RAW         (UART1 + 0x04)
++#define CLKDIV          (UART1 + 0x14)
++#define CONF0           (UART1 + 0x20)
++#define FSM_STATUS      (UART1 + 0x6c)
++#define CLK_CONF        (UART1 + 0x78)
++
++#define TX_DONE         BIT(14)
++#define PARITY_ODD      BIT(0)
++#define PARITY_EN       BIT(1)
++#define BIT_NUM(n)      ((uint32_t)((n) - 5) << 2)
++#define STOP(n)         ((uint32_t)(n) << 4)        /* 1: 1, 2: 1.5, 3: 2 stop bits */
++#define TXD_INV         BIT(22)
++#define SCLK_APB        ((1u << 20) | BIT(22) | BIT(24) | BIT(25))
++#define PIN             8
++
++typedef struct {
++    int64_t t[64];
++    int level[64];
++    int n;
++} Edges;
++
++/* GPIO8's levels in a VCD the analyzer wrote: its wire is '!' + 8; the first entry
++ * is the level at the start ($dumpvars) */
++static void read_edges(const char *vcd, Edges *e)
++{
++    const char *p = strstr(vcd, "$enddefinitions");
++    int64_t t = 0;
++    g_assert(p);
++    e->n = 0;
++    for (p = strchr(p, '\n'); p && *p; p = strchr(p + 1, '\n')) {
++        if (p[1] == '#') {
++            t = g_ascii_strtoll(p + 2, NULL, 10);
++        } else if ((p[1] == '0' || p[1] == '1') && p[2] == '!' + PIN && e->n < 64) {
++            e->t[e->n] = t;
++            e->level[e->n++] = p[1] - '0';
++        }
++    }
++}
++
++static QTestState *start(char **path)
++{
++    int fd = g_file_open_tmp("esp32s3-uart-XXXXXX.vcd", path, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    QTestState *qts = qtest_initf("-machine esp32s3 "
++                                  "-global driver=esp32s3.gpio,property=la-file,value=%s "
++                                  "-global driver=esp32s3.gpio,property=la-pins,value=%u",
++                                  *path, 1u << PIN);
++    qtest_writel(qts, OUT_SEL(PIN), U1TXD_OUT_IDX);
++    qtest_writel(qts, CLK_CONF, SCLK_APB);           /* 80 MHz, no pre-divider */
++    return qts;
++}
++
++static void finish(QTestState *qts, char *path, Edges *e)
++{
++    qtest_quit(qts);
++    g_autofree char *vcd = NULL;
++    g_assert(g_file_get_contents(path, &vcd, NULL, NULL));
++    unlink(path);
++    g_free(path);
++    read_edges(vcd, e);
++}
++
++/* Expected levels of a frame, LSB first, in half bits, appended from t at bit_ps */
++static int frame_halves(uint8_t byte, int data, int parity, int stop_halves, int *h)
++{
++    int n = 0;
++    h[n++] = 0; h[n++] = 0;
++    int ones = 0;
++    for (int i = 0; i < data; i++) {
++        int b = (byte >> i) & 1;
++        ones += b;
++        h[n++] = b; h[n++] = b;
++    }
++    if (parity >= 0) {
++        int b = (ones & 1) ^ parity;
++        h[n++] = b; h[n++] = b;
++    }
++    for (int i = 0; i < stop_halves; i++) {
++        h[n++] = 1;
++    }
++    return n;
++}
++
++/* The expected changes for frames sent back to back from t0 */
++static void expect(const Edges *e, int first, int64_t t0, double bit_ns,
++                   const uint8_t *bytes, int count, int data, int parity, int stop_halves,
++                   int inv)
++{
++    int h[64], level = 1, k = first;
++    double t = t0;
++    for (int f = 0; f < count; f++) {
++        int n = frame_halves(bytes[f], data, parity, stop_halves, h);
++        for (int i = 0; i < n; i++) {
++            if (h[i] != level) {
++                level = h[i];
++                g_assert_cmpint(k, <, e->n);
++                g_assert_cmpint(e->level[k], ==, level ^ inv);
++                g_assert_cmpint(llabs(e->t[k] - (int64_t)t), <=, 1);
++                k++;
++            }
++            t += bit_ns / 2;
++        }
++    }
++    if (level != 1) {
++        g_assert_cmpint(e->level[k], ==, 1 ^ inv);
++        k++;
++    }
++    g_assert_cmpint(k, ==, e->n);
++}
++
++/* 1 Mbaud, 8N1: two bytes back to back; busy until the last stop bit */
++static void test_8n1(void)
++{
++    char *path;
++    QTestState *qts = start(&path);
++    qtest_writel(qts, CLKDIV, 80);
++    qtest_writel(qts, CONF0, BIT_NUM(8) | STOP(1));
++    int64_t t0 = qtest_clock_step(qts, 1000);
++    qtest_writel(qts, FIFO, 0x55);
++    qtest_writel(qts, FIFO, 0xA3);
++    g_assert_cmphex(qtest_readl(qts, FSM_STATUS) & 0xf0, !=, 0);
++    g_assert_cmphex(qtest_readl(qts, INT_RAW) & TX_DONE, ==, 0);
++    qtest_clock_step(qts, 19000);                    /* 19 of the 20 bits */
++    g_assert_cmphex(qtest_readl(qts, INT_RAW) & TX_DONE, ==, 0);
++    qtest_clock_step(qts, 1000);
++    g_assert_cmphex(qtest_readl(qts, FSM_STATUS) & 0xf0, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, INT_RAW) & TX_DONE, ==, TX_DONE);
++    Edges e;
++    finish(qts, path, &e);
++    /* The pin: low until the matrix routed it, then idle high */
++    g_assert_cmpint(e.level[0], ==, 0);
++    g_assert_cmpint(e.level[1], ==, 1);
++    static const uint8_t b[] = { 0x55, 0xA3 };
++    expect(&e, 2, t0, 1000.0, b, 2, 8, -1, 2, 0);
++}
++
++/* 115200 from a fractional divider (694 + 7/16 at 80 MHz), 7 data bits, even and odd
++ * parity, 1.5 and 2 stop bits, and the format and rate kept by bytes already written */
++static void test_formats(void)
++{
++    char *path;
++    QTestState *qts = start(&path);
++    qtest_writel(qts, CLKDIV, 694 | (7 << 20));
++    qtest_writel(qts, CONF0, BIT_NUM(7) | PARITY_EN | STOP(2));
++    int64_t t0 = qtest_clock_step(qts, 1000);
++    qtest_writel(qts, FIFO, 0x5B);                   /* 7 bits: 1011011, five ones */
++    qtest_writel(qts, CONF0, BIT_NUM(7) | PARITY_EN | PARITY_ODD | STOP(3));
++    qtest_writel(qts, CLKDIV, 80);                   /* the first byte is unchanged */
++    qtest_clock_step(qts, 200000);
++    Edges e;
++    finish(qts, path, &e);
++    static const uint8_t b[] = { 0x5B };
++    const double bit = 1e9 * (694 + 7 / 16.0) / 80e6;
++    expect(&e, 2, t0, bit, b, 1, 7, 0, 3, 0);
++}
++
++/* TXD_INV inverts the line, idle included */
++static void test_inverted(void)
++{
++    char *path;
++    QTestState *qts = start(&path);
++    qtest_writel(qts, CLKDIV, 80);
++    qtest_writel(qts, CONF0, BIT_NUM(8) | STOP(1) | TXD_INV);
++    int64_t t0 = qtest_clock_step(qts, 1000);
++    qtest_writel(qts, FIFO, 0x0F);
++    qtest_clock_step(qts, 20000);
++    Edges e;
++    finish(qts, path, &e);
++    g_assert_cmpint(e.level[1], ==, 1);              /* idle high once routed */
++    g_assert_cmpint(e.level[2], ==, 0);              /* then inverted: idle low */
++    static const uint8_t b[] = { 0x0F };
++    expect(&e, 3, t0, 1000.0, b, 1, 8, -1, 2, 1);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/esp32s3/uart-wire/8n1", test_8n1);
++    qtest_add_func("/esp32s3/uart-wire/formats", test_formats);
++    qtest_add_func("/esp32s3/uart-wire/inverted", test_inverted);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index ac6d6dc..33af209 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -275,7 +275,7 @@ qtests_riscv32 = \
+ qtests_xtensa = \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+-  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-clock-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-clock-test', 'esp32s3-uart-wire-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
+ 
+ qtests_riscv64 = \
+-- 
+2.43.0
+
