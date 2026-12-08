@@ -152,7 +152,7 @@ records pads in virtual time; PulseView opens its captures.
 | GPIO out (OUT, W1TS/W1TC), open drain, pulls, external drives | Yes, at the write's virtual time | CPU timing: `-icount`, fitted (below) |
 | GP-SPI chip selects, LCD_CAM CS and D/C | Yes | |
 | GP-SPI SCLK, MOSI (MISO in) | Yes (0038), while the analyzer records them: per bit at the SPI clock in the configured mode; CS until TRANS_DONE | MISO and quad lines; bytes still move on the bus at the start |
-| I2C SCL/SDA | No | Start, bits, ACK, stop at the configured SCL timing |
+| I2C SCL/SDA | Yes (0039), while the analyzer records them: start, bits, the device's ACKs and data, stop at the timing registers' cycles | Clock stretching by a device; the real board's numbers |
 | UART TX (RX in) | TX: yes (0035), at the dividers' bit time; TX_DONE waits for the last stop bit | RX from a pin; TX_IDLE_NUM's gap |
 | LEDC | Yes (0037): PWM from the timer's clock, divider and resolution, HPOINT, DUTY and its fraction; fades and their interrupts | Periods under 100 ns; the real board's numbers |
 | RMT | TX: yes (0036), each symbol's levels at the group and channel clocks' tick; idle level, TX_STOP | The carrier; RX from a pin |
@@ -218,6 +218,8 @@ Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays 
 - **SPI** (segment 7): CS on GPIO8 was a zero-width pulse; it now stays low for the
   transaction (18 us at 1 MHz: 16 bits and a setup and hold cycle). SCLK (GPIO9) and MOSI
   (GPIO10) carry `a5 3c` at 1 MHz and 4 MHz, mode 0.
+- **I2C** (segment 8): START, `a0` NACKed (no device at 0x50), STOP at 100 kHz (10 us a bit)
+  and 400 kHz (2.5 us) on GPIO9/GPIO10.
 - **Edges land on the `-icount` grid**: with `shift=2` virtual time moves in 4 ns
   instruction steps, so a 125 ns half period comes out as 124/124/124/128 and the UART's
   8680.6 ns bits as 8680/8681. Averages are exact; single edges are within 2^shift ns.

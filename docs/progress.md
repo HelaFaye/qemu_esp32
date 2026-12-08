@@ -2,7 +2,7 @@
 
 _Last updated: 2026-12-08 (America/Los_Angeles)_
 
-## 2026-12-08 — UART TX (0035), RMT TX (0036), LEDC (0037) and SPI (0038) on their pins; GPIO validation firmware
+## 2026-12-08 — UART TX (0035), RMT TX (0036), LEDC (0037), SPI (0038) and I2C (0039) on their pins; GPIO validation firmware
 
 **Branch:** `claude/determined-cray-ubv8bw` (patches 0032, 0035 and `firmware/gpio-validate` from this workstream; 0033 and 0034 from the I2SPI one)
 
@@ -13,6 +13,7 @@ _Last updated: 2026-12-08 (America/Los_Angeles)_
 - **Patch 0036**, `esp32s3.rmt`: the TX channels' symbols on RMT_SIG_OUTn (GPIO matrix 81 + n), each level at its time on the channel's own clock, the idle level, TX_STOP. The tick now includes the group clock divider (RMT_SYS_CONF); ESP-IDF's 10 MHz resolution had run 8 times fast. The carrier is not modelled (envelope only, logged).
 - **Patch 0037**, `esp32s3.ledc`: a model of the LED PWM controller (it only kept its registers), PWM on LEDC_LS_SIG_OUTn (GPIO matrix 73 + n) with the fraction's dither, updates from the next period, fades and interrupts. `esp32s3-phy-test` no longer checks LEDC as a plain register (LOW_SPEED_UPDATE now reads 0, as on the chip).
 - **Patch 0038**, `esp32s3.gpspi`: CS active until TRANS_DONE (it was released at once); SCLK and MOSI drawn bit by bit in the configured mode while the logic analyzer records a pin they reach.
+- **Patch 0039**, `esp32s3.i2c`: the transaction's timeline from the timing registers; SCL, SDA and the device's ACKs/data on SDA drawn while recorded; GPIO `sig-low` for a bus device's wired AND. Every peripheral `gpio-validate` exercises now reaches its pins.
 - **`firmware/gpio-validate`** prints its pin map at boot (analyzer channel = firmware GPIO); `capture.py --icount` runs `sleep=off`.
 
 ### Verified (locally, this session)
@@ -25,6 +26,8 @@ _Last updated: 2026-12-08 (America/Los_Angeles)_
 - RMT CI (cddc23d): QEMU patches [48010511383](https://github.com/HelaFaye/qemu_esp32/actions/runs/48010511383) and legacy examples [48010511349](https://github.com/HelaFaye/qemu_esp32/actions/runs/48010511349) passed; Firmware in QEMU [48010511183](https://github.com/HelaFaye/qemu_esp32/actions/runs/48010511183) was still running when this was written.
 - 0038: `esp32s3-gpspi-test` (8 cases, modes 0 and 3 to the ns) and every S3 qtest pass; `gpio-validate`'s SPI segment: CS 18 us at 1 MHz, `a5 3c` on SCLK/MOSI at 1 and 4 MHz.
 - LEDC CI (9667ad5): QEMU patches [48011367068](https://github.com/HelaFaye/qemu_esp32/actions/runs/48011367068) passed; the firmware and legacy runs were still running when this was written.
+- 0039: `esp32s3-i2c-test` (4 cases; the pins decode to `S 90A 00A S 91A 1fA 00N P`, SCL 5000/4975 ns) and every S3 qtest pass; `gpio-validate`'s I2C segment: `a0` NACKed at 100 and 400 kHz. The 39 patches apply to BASE and give the tree tested.
+- RMT CI (cddc23d): all three workflows passed ([firmware 48010511183](https://github.com/HelaFaye/qemu_esp32/actions/runs/48010511183)). LEDC (9667ad5) and SPI (da73ad6): QEMU patches passed; their firmware runs were still running when this was written.
 - gbagate devkit gate image (`firmware/gbagate/COMMIT`): its `qemu/accurate_boot.py` passes every check.
 
 ### CI evidence (commit 76b199e)
@@ -44,7 +47,7 @@ _Last updated: 2026-12-08 (America/Los_Angeles)_
 ### Next
 
 1. Real SuperMini capture of `gpio-validate` (PulseView, 24 MHz, D0 rising), then `la/la.py compare` and `fit` against the emulated one.
-2. I2C's SCL and SDA on the pins (plan section 4), each with a VCD qtest like `esp32s3-uart-wire-test`.
+2. What the pins still lack: the RMT carrier, SPI MISO and quad lines, receive sides (UART RXD, RMT RX) from a pin, I2C clock stretching, UART TX_IDLE_NUM (plan section 4), each with a VCD qtest like `esp32s3-uart-wire-test`.
 
 ## 2026-11-30 — Fan-array I2SPI READY selector model
 
