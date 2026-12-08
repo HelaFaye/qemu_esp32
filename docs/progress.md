@@ -49,6 +49,17 @@ SuperMini HW-747 V0.0.2 (ESP32-S3FH4R2) and uploads it (`gpio-validate-firmware`
 4 MB `flash.bin`, the parts with `flash_args`, `SHA256SUMS`) with the emulated capture
 (`gpio-validate-emulated`). Not yet run on the board.
 
+- The first CI build (run 48089174788) was an ESP32 image: `sdkconfig.defaults` was
+  git-ignored (`sdkconfig.*`) and never committed. Fixed (now an exception, and `build.sh`
+  passes `IDF_TARGET=esp32s3` and refuses any other target, flash size, console or CPU
+  speed). Its emulated capture had raced the console; `capture.py` now records from boot
+  and fails unless pass 1 has its 9 syncs and every channel moves.
+- The image is reproducible (`CONFIG_APP_REPRODUCIBLE_BUILD`, a fixed `version.txt`): run
+  [48093627702](https://github.com/HelaFaye/qemu_esp32/actions/runs/48093627702) at edce32f
+  printed the same SHA-256 for every file as a local build of that commit
+  (`flash.bin` b1be55f8...). This session can't download Actions artifacts (their blob host
+  is outside its network policy), so the image handed over was that matching local build.
+
 ### Next
 
 1. Real SuperMini capture of `gpio-validate` (PulseView, 24 MHz, D0 rising), then `la/la.py compare` and `fit` against the emulated one.
