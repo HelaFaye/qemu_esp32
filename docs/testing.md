@@ -12,14 +12,14 @@ patched tree, `tests/qtest/`:
 |---|---|
 | `esp32s3-intmatrix-test` | The interrupt matrix's status registers |
 | `esp32s3-gpio-test` | Pins, the GPIO matrix, IO_MUX pulls, interrupts |
-| `esp32s3-gpspi-test` | GP-SPI2/3: chip selects, phases, timing, GDMA |
+| `esp32s3-gpspi-test` | GP-SPI2/3: chip selects, phases, timing, GDMA; the pins from the analyzer's VCD in modes 0 and 3 (CS until TRANS_DONE, every SCLK edge and MOSI bit at 10 MHz) |
 | `esp32s3-spi-devices-test` | ILI9341, XPT2046, SD; a display's power domain; noise on its wires |
 | `esp32s3-i2c-test` | I2C0/1: transfers, NACKs, long writes |
 | `esp32s3-i2c-devices-test` | SSD1306, touch, keyboard, MCP23017, buttons and encoders, the ICM-45686 IMU's FIFO and motion; power domains; bus noise; pin glitches |
 | `esp32s3-sx1262-test` | Two QEMUs' radios on one air |
 | `esp32s3-usb-serial-jtag-test` | USB Serial/JTAG with and without a host; IN_EMPTY while the FIFO is empty |
 | `esp32s3-brownout-test` | The supply, the brown-out detector, power cuts |
-| `esp32s3-phy-test` | What Wi-Fi start-up polls (calibrations, the MAC's reset), the temperature sensor, ADC conversions; LEDC's registers |
+| `esp32s3-phy-test` | What Wi-Fi start-up polls (calibrations, the MAC's reset), the temperature sensor, ADC conversions |
 | `esp32s3-wifi-test` | The Wi-Fi MAC and access point: a beacon received, the receive registers ESP-IDF follows, a reload, a probe answered, nothing off channel; malformed input: transmit lengths from 0 to 4095, an SSID element too long for its frame, a frame larger than the guest's buffer, short data frames |
 | `esp32s3-rmt-test` | The RMT's transmit side: an LED's three bytes sent and read back, the threshold and end interrupts on a wrapping transmission; the pin from the analyzer's VCD at a 100 ns tick (each level at its time, equal levels with no edge, an end marker's level, the idle level) and TX_STOP part-way |
 | `esp32s3-mmu-test` | One flash page at two virtual pages: unmapping one leaves the other readable |

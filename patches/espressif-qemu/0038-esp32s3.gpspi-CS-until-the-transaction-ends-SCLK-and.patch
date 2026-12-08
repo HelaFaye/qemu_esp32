@@ -1,0 +1,540 @@
+From 7c4f2a5aec790a60caf2017c2356066381e2f929 Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
+Date: Tue, 8 Dec 2026 07:36:05 +0000
+Subject: [PATCH 38/38] esp32s3.gpspi: CS until the transaction ends; SCLK and MOSI
+ on the pins
+
+The bytes still move on the SSI bus when CMD.USR starts the transaction,
+with CS active. CS now goes inactive with TRANS_DONE, once the last bit
+(and the CS hold cycles) would have gone out, instead of at once: a
+logic analyzer saw a zero-width CS. Devices on the bus see the same
+order (selected, data, deselected), with the deselect when the chip's
+would be.
+
+SCLK and MOSI (FSPICLK/FSPID, 101/103; SPI3_CLK/SPI3_D, 66/68) are drawn
+bit by bit at the SPI clock, after the CS setup cycles, in the mode
+MISC.CK_IDLE_EDGE (CPOL) and USER.CK_OUT_EDGE (CPHA = CK_OUT_EDGE ^ CPOL)
+select, MSB first unless WR_BIT_ORDER: the command, the address, the
+data out; MOSI keeps its level in dummy and read phases. SCLK idles at
+CK_IDLE_EDGE from the MISC write. A fast clock costs a timer event a
+half bit, so they are drawn only while the logic analyzer records a pin
+they reach (esp32s3_gpio_signal_recorded(), new). MISO and the quad
+lines aren't drawn.
+
+esp32s3-gpspi-test: pins_mode0 and pins_mode3, from the analyzer's VCD:
+CS low at the start and high with TRANS_DONE, every SCLK edge and MOSI
+bit of 0xA5 at 10 MHz to the ns.
+---
+ hw/gpio/esp32s3_gpio.c           |  17 ++++
+ hw/ssi/esp32s3_gpspi.c           | 143 +++++++++++++++++++++++++++++--
+ hw/xtensa/esp32s3.c              |   8 ++
+ include/hw/gpio/esp32s3_gpio.h   |   7 ++
+ include/hw/ssi/esp32s3_gpspi.h   |  13 +++
+ tests/qtest/esp32s3-gpspi-test.c | 119 +++++++++++++++++++++++++
+ 6 files changed, 299 insertions(+), 8 deletions(-)
+
+diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
+index 4525fa4..1d12803 100644
+--- a/hw/gpio/esp32s3_gpio.c
++++ b/hw/gpio/esp32s3_gpio.c
+@@ -520,6 +520,23 @@ void esp32s3_gpio_add_listener(ESP32S3GPIOState *s, int pin, qemu_irq irq)
+     qemu_set_irq(irq, (s->level >> pin) & 1);
+ }
+ 
++bool esp32s3_gpio_signal_recorded(ESP32S3GPIOState *s, int sig)
++{
++    if (!s || !s->la) {
++        return false;
++    }
++    for (int n = 0; n < PINS; n++) {
++        if (!((s->la_pins >> n) & 1)) {
++            continue;
++        }
++        const int io = iomux_signal(s, n);
++        if (io == sig || (io < 0 && OUT_SEL(s->func_out_sel[n]) == sig)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ /* A peripheral's output signal (index: the signal number in FUNC_OUT_SEL_CFG) */
+ static void esp32s3_gpio_sig_out(void *opaque, int sig, int level)
+ {
+diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
+index ebbee9b..bd4864d 100644
+--- a/hw/ssi/esp32s3_gpspi.c
++++ b/hw/ssi/esp32s3_gpspi.c
+@@ -7,6 +7,14 @@
+  * or half. Chip selects follow MISC: the enabled ones go active for the transaction
+  * (MASTER_CS_POL) and stay so with CS_KEEP_ACTIVE. TRANS_DONE comes once the bits would
+  * have gone out at the configured clock, so a driver's timing is the chip's.
++ *
++ * The pins: the bytes move on the SSI bus when the transaction starts, with CS active;
++ * CS goes inactive when it ends (with TRANS_DONE), as on the chip. SCLK and MOSI (FSPICLK
++ * and FSPID, or SPI3's CLK and D) are drawn bit by bit at the SPI clock in the mode
++ * MISC.CK_IDLE_EDGE (CPOL) and USER.CK_OUT_EDGE (CPHA = CK_OUT_EDGE ^ CPOL) set, after
++ * the CS setup cycles, only while the logic analyzer records a pin they reach: a fast
++ * clock costs an event a half bit. MOSI isn't driven in dummy and read phases (it keeps
++ * its level); MISO and the quad lines aren't drawn.
+  * Register layout: ESP-IDF's soc/esp32s3/register/soc/spi_struct.h and hal/spi_ll.h.
+  *
+  * This program is free software; you can redistribute it and/or modify
+@@ -21,6 +29,7 @@
+ #include "hw/irq.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/ssi/esp32s3_gpspi.h"
++#include "hw/gpio/esp32s3_gpio.h"
+ 
+ #define A_CMD           0x00
+ #define A_ADDR          0x04
+@@ -59,6 +68,7 @@
+ 
+ #define USER_DOUTDIN            BIT(0)
+ #define USER_CS_HOLD            BIT(6)
++#define USER_CK_OUT_EDGE        BIT(9)
+ #define USER_CS_SETUP           BIT(7)
+ #define USER_MISO_HIGHPART      BIT(24)
+ #define USER_MOSI_HIGHPART      BIT(25)
+@@ -74,6 +84,7 @@
+ 
+ #define MISC_CS_DIS(n)          BIT(n)
+ #define MISC_CS_POL(n)          BIT(7 + (n))
++#define MISC_CK_IDLE_EDGE       BIT(29)
+ #define MISC_CS_KEEP_ACTIVE     BIT(30)
+ 
+ #define DMA_CONF_RX_ENA         BIT(27)
+@@ -143,6 +154,78 @@ static uint64_t sclk_hz(ESP32S3GPSPIState *s)
+     return src / (CLOCK_PRE(s->clock) + 1) / (CLOCK_N(s->clock) + 1);
+ }
+ 
++/* ---- SCLK and MOSI on the pins ------------------------------------------------------ */
++
++static int sclk_signal(ESP32S3GPSPIState *s)
++{
++    return s->port == 2 ? 101 : 66;     /* FSPICLK_OUT_IDX, SPI3_CLK_OUT_IDX */
++}
++
++static int mosi_signal(ESP32S3GPSPIState *s)
++{
++    return s->port == 2 ? 103 : 68;     /* FSPID_OUT_IDX, SPI3_D_OUT_IDX */
++}
++
++/* Bits as they leave: MSB first unless WR_BIT_ORDER; 2 marks MOSI not driven */
++static void wire_add(ESP32S3GPSPIState *s, GByteArray *bits, const uint8_t *bytes,
++                     size_t nbits, bool driven)
++{
++    const bool lsb_first = CTRL_WR_BIT_ORDER(s->ctrl);
++    for (size_t i = 0; i < nbits; i++) {
++        uint8_t b = 2;
++        if (driven) {
++            const uint8_t byte = bytes[i / 8];
++            b = lsb_first ? (byte >> (i % 8)) & 1 : (byte >> (7 - i % 8)) & 1;
++        }
++        g_byte_array_append(bits, &b, 1);
++    }
++}
++
++static void wire_step(void *opaque)
++{
++    ESP32S3GPSPIState *s = ESP32S3_GPSPI(opaque);
++    const uint32_t h = s->wire_half, i = h / 2;
++
++    if (h >= 2 * s->wire_nbits) {
++        qemu_set_irq(s->sclk_out, s->wire_cpol);        /* the last edge, then idle */
++        g_free(s->wire_bits);
++        s->wire_bits = NULL;
++        return;
++    }
++    if (h % 2 == 0) {
++        qemu_set_irq(s->sclk_out, s->wire_cpha ? !s->wire_cpol : s->wire_cpol);
++        if (s->wire_bits[i] != 2) {
++            qemu_set_irq(s->mosi_out, s->wire_bits[i]);
++        }
++    } else {
++        qemu_set_irq(s->sclk_out, s->wire_cpha ? s->wire_cpol : !s->wire_cpol);
++    }
++    s->wire_half++;
++    timer_mod(s->wire_timer, (int64_t)(s->wire_t0 + s->wire_half * s->wire_half_ns + 0.5));
++}
++
++static void wire_stop(ESP32S3GPSPIState *s)
++{
++    timer_del(s->wire_timer);
++    g_free(s->wire_bits);
++    s->wire_bits = NULL;
++}
++
++/* Draw the transaction's bits from t0 (virtual ns) */
++static void wire_start(ESP32S3GPSPIState *s, GByteArray *bits, double t0)
++{
++    wire_stop(s);
++    s->wire_cpol = s->misc & MISC_CK_IDLE_EDGE;
++    s->wire_cpha = !!(s->user & USER_CK_OUT_EDGE) ^ s->wire_cpol;
++    s->wire_half_ns = 1e9 / MAX(sclk_hz(s), 1) / 2;
++    s->wire_nbits = bits->len;
++    s->wire_bits = g_byte_array_free(bits, false);
++    s->wire_half = 0;
++    s->wire_t0 = t0;
++    qemu_set_irq(s->sclk_out, s->wire_cpol);
++    timer_mod(s->wire_timer, (int64_t)(t0 + 0.5));
++}
++
+ static void buf_bytes(ESP32S3GPSPIState *s, uint8_t *out, bool highpart, size_t n)
+ {
+     const uint8_t *src = (const uint8_t *)s->data + (highpart ? 32 : 0);
+@@ -163,22 +246,38 @@ static void run_transaction(ESP32S3GPSPIState *s)
+     uint64_t bits = 0;
+     const bool tx_dma = s->dma_conf & DMA_CONF_TX_ENA;
+     const bool rx_dma = s->dma_conf & DMA_CONF_RX_ENA;
++    GByteArray *wire = NULL;
++
++    if (s->gpio && (esp32s3_gpio_signal_recorded(s->gpio, sclk_signal(s)) ||
++                    esp32s3_gpio_signal_recorded(s->gpio, mosi_signal(s)))) {
++        wire = g_byte_array_new();
++    }
+ 
++    timer_del(s->done_timer);
+     set_cs(s, true);
+ 
+     if (s->user & USER_COMMAND) {
+         int n = USER2_CMD_BITS(s->user2);
+         uint16_t v = s->user2 & 0xFFFF;
+-        xfer(s, v & 0xFF);
++        const uint8_t cmd[2] = { v & 0xFF, v >> 8 };
++        xfer(s, cmd[0]);
+         if (n > 8) {
+-            xfer(s, v >> 8);
++            xfer(s, cmd[1]);
++        }
++        if (wire) {
++            wire_add(s, wire, cmd, n, true);
+         }
+         bits += n;
+     }
+     if (s->user & USER_ADDR) {
+         int n = USER1_ADDR_BITS(s->user1);
++        uint8_t a[4];
+         for (int i = 0; i < DIV_ROUND_UP(n, 8); i++) {
+-            xfer(s, s->addr >> (24 - 8 * i));
++            a[i] = s->addr >> (24 - 8 * i);
++            xfer(s, a[i]);
++        }
++        if (wire) {
++            wire_add(s, wire, a, n, true);
+         }
+         bits += n;
+     }
+@@ -187,6 +286,9 @@ static void run_transaction(ESP32S3GPSPIState *s)
+         for (int i = 0; i < DIV_ROUND_UP(n, 8); i++) {
+             xfer(s, 0xFF);
+         }
++        if (wire) {
++            wire_add(s, wire, NULL, n, false);
++        }
+         bits += n;
+     }
+ 
+@@ -218,6 +320,9 @@ static void run_transaction(ESP32S3GPSPIState *s)
+             for (size_t i = 0; i < n; i++) {
+                 rx[i] = xfer(s, tx[i]);
+             }
++            if (wire) {
++                wire_add(s, wire, tx, nbits, mosi);
++            }
+             bits += nbits;
+         } else {
+             /* Half duplex with both phases: write, then read the same length */
+@@ -227,6 +332,10 @@ static void run_transaction(ESP32S3GPSPIState *s)
+             for (size_t i = 0; i < n; i++) {
+                 rx[i] = xfer(s, 0xFF);
+             }
++            if (wire) {
++                wire_add(s, wire, tx, nbits, true);
++                wire_add(s, wire, NULL, nbits, false);
++            }
+             bits += 2 * nbits;
+         }
+         if (nbits % 8 && miso) {
+@@ -246,19 +355,24 @@ static void run_transaction(ESP32S3GPSPIState *s)
+         }
+     }
+ 
+-    if (!(s->misc & MISC_CS_KEEP_ACTIVE)) {
+-        set_cs(s, false);
+-    }
++    /* CS goes inactive with TRANS_DONE, once the last bit would have gone out */
++    s->release_cs = !(s->misc & MISC_CS_KEEP_ACTIVE);
+ 
+     /* Done when the last bit would have gone out (CS setup and hold are a few cycles more) */
++    uint32_t setup = 0;
+     if (s->user & USER_CS_SETUP) {
+-        bits += ((s->user1 >> 17) & 0x1F) + 1;
++        setup = ((s->user1 >> 17) & 0x1F) + 1;
++        bits += setup;
+     }
+     if (s->user & USER_CS_HOLD) {
+         bits += ((s->user1 >> 22) & 0x1F) + 1;
+     }
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     uint64_t ns = muldiv64(bits, NANOSECONDS_PER_SECOND, MAX(sclk_hz(s), 1));
+-    timer_mod(s->done_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(ns, 1));
++    timer_mod(s->done_timer, now + MAX(ns, 1));
++    if (wire) {
++        wire_start(s, wire, now + setup * 1e9 / MAX(sclk_hz(s), 1));
++    }
+ }
+ 
+ static void transaction_done(void *opaque)
+@@ -271,6 +385,10 @@ static void transaction_done(void *opaque)
+     if (s->user & USER_MISO) {
+         done |= (s->dma_conf & DMA_CONF_RX_ENA) ? INT_RD_DMA_DONE : INT_RD_BUF_DONE;
+     }
++    if (s->release_cs) {
++        s->release_cs = false;
++        set_cs(s, false);
++    }
+     s->cmd &= ~CMD_USR;
+     s->int_raw |= done;
+     update_irq(s);
+@@ -343,6 +461,9 @@ static void esp32s3_gpspi_write(void *opaque, hwaddr addr, uint64_t value, unsig
+         if (keep && !(value & MISC_CS_KEEP_ACTIVE)) {
+             set_cs(s, false);           /* The end of a CS_KEEP_ACTIVE run */
+         }
++        if (!s->wire_bits) {
++            qemu_set_irq(s->sclk_out, value & MISC_CK_IDLE_EDGE);   /* SCLK's idle level */
++        }
+         break;
+     }
+     case A_DIN_MODE:    s->din_mode = value; break;
+@@ -375,6 +496,8 @@ static void esp32s3_gpspi_reset_hold(Object *obj, ResetType type)
+     ESP32S3GPSPIState *s = ESP32S3_GPSPI(obj);
+ 
+     timer_del(s->done_timer);
++    wire_stop(s);
++    s->release_cs = false;
+     s->cmd = s->addr = s->ctrl = 0;
+     s->clock = 0x80003043;              /* Reset values from the TRM */
+     s->user = 0x800000C0;
+@@ -390,6 +513,7 @@ static void esp32s3_gpspi_reset_hold(Object *obj, ResetType type)
+     s->slave1 = 0;
+     s->clk_gate = 0;
+     set_cs(s, false);
++    qemu_set_irq(s->sclk_out, 0);
+     update_irq(s);
+ }
+ 
+@@ -414,7 +538,10 @@ static void esp32s3_gpspi_init(Object *obj)
+     sysbus_init_mmio(sbd, &s->iomem);
+     sysbus_init_irq(sbd, &s->irq);
+     qdev_init_gpio_out_named(DEVICE(s), s->cs, ESP32S3_GPSPI_CS_OUT, ESP32S3_GPSPI_CS_COUNT);
++    qdev_init_gpio_out_named(DEVICE(s), &s->sclk_out, ESP32S3_GPSPI_SCLK_OUT, 1);
++    qdev_init_gpio_out_named(DEVICE(s), &s->mosi_out, ESP32S3_GPSPI_MOSI_OUT, 1);
+     s->done_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, transaction_done, s);
++    s->wire_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, wire_step, s);
+ }
+ 
+ static Property esp32s3_gpspi_properties[] = {
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 495eb7e..3e30d02 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -1113,7 +1113,15 @@ static void esp32s3_machine_init(MachineState *machine)
+             ESP32S3GPSPIState *spi = &ss->gpspi[i];
+             qdev_prop_set_uint32(DEVICE(spi), "port", 2 + i);
+             spi->gdma = ESP_GDMA(&ss->gdma);
++            spi->gpio = &ss->gpio;
+             sysbus_realize(SYS_BUS_DEVICE(spi), &error_fatal);
++            /* SCLK and MOSI: FSPICLK/FSPID (101, 103), SPI3_CLK/SPI3_D (66, 68) */
++            qdev_connect_gpio_out_named(DEVICE(spi), ESP32S3_GPSPI_SCLK_OUT, 0,
++                                        qdev_get_gpio_in_named(DEVICE(&ss->gpio), ESP32S3_GPIO_SIG_OUT,
++                                                               i == 0 ? 101 : 66));
++            qdev_connect_gpio_out_named(DEVICE(spi), ESP32S3_GPSPI_MOSI_OUT, 0,
++                                        qdev_get_gpio_in_named(DEVICE(&ss->gpio), ESP32S3_GPIO_SIG_OUT,
++                                                               i == 0 ? 103 : 68));
+             memory_region_add_subregion_overlap(sys_mem, base[i],
+                                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(spi), 0), 0);
+             sysbus_connect_irq(SYS_BUS_DEVICE(spi), 0,
+diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
+index 711b0fd..1e26743 100644
+--- a/include/hw/gpio/esp32s3_gpio.h
++++ b/include/hw/gpio/esp32s3_gpio.h
+@@ -77,3 +77,10 @@ typedef struct ESP32S3GPIOState {
+ 
+ /* Have `irq` follow the level of `pin` from now on (and set it to the current level) */
+ void esp32s3_gpio_add_listener(ESP32S3GPIOState *s, int pin, qemu_irq irq);
++
++/*
++ * Is the logic analyzer recording a pin that output signal sig drives (through the GPIO
++ * matrix or a pin's IO_MUX function)? Peripherals whose edges are costly to draw (a fast
++ * SPI clock) draw them only then.
++ */
++bool esp32s3_gpio_signal_recorded(ESP32S3GPIOState *s, int sig);
+diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
+index aa1c276..37a5b84 100644
+--- a/include/hw/ssi/esp32s3_gpspi.h
++++ b/include/hw/ssi/esp32s3_gpspi.h
+@@ -22,6 +22,8 @@
+ OBJECT_DECLARE_SIMPLE_TYPE(ESP32S3GPSPIState, ESP32S3_GPSPI)
+ 
+ #define ESP32S3_GPSPI_CS_COUNT  6       /* SPI2: 6, SPI3: 3 */
++#define ESP32S3_GPSPI_SCLK_OUT  "sclk"
++#define ESP32S3_GPSPI_MOSI_OUT  "mosi"
+ #define ESP32S3_GPSPI_CS_OUT    "cs"    /* The CSn signals, to the GPIO matrix */
+ #define ESP32S3_GPSPI_REGS      0x100
+ #define ESP32S3_GPSPI_BUF_WORDS 16
+@@ -43,4 +45,15 @@ struct ESP32S3GPSPIState {
+     uint32_t dma_conf, int_ena, int_raw;
+     uint32_t data[ESP32S3_GPSPI_BUF_WORDS];
+     uint32_t slave, slave1, clk_gate;
++
++    /* The pins: CS is released when the transaction ends; SCLK and MOSI are drawn bit by
++     * bit while the logic analyzer records a pin they reach */
++    struct ESP32S3GPIOState *gpio;
++    qemu_irq sclk_out, mosi_out;
++    QEMUTimer *wire_timer;
++    uint8_t *wire_bits;                 /* per bit: 0, 1, or 2 (MOSI not driven) */
++    uint32_t wire_nbits, wire_half;
++    double wire_t0, wire_half_ns;
++    bool wire_cpol, wire_cpha;
++    bool release_cs;                    /* at the end of the transaction under way */
+ };
+diff --git a/tests/qtest/esp32s3-gpspi-test.c b/tests/qtest/esp32s3-gpspi-test.c
+index 2ba681d..4e2aecc 100644
+--- a/tests/qtest/esp32s3-gpspi-test.c
++++ b/tests/qtest/esp32s3-gpspi-test.c
+@@ -215,6 +215,123 @@ static void test_dma(void)
+     qtest_quit(qts);
+ }
+ 
++/*
++ * The pins, from the logic analyzer's VCD: CS low for the transaction, SCLK and MOSI bit
++ * by bit at 10 MHz in mode 0 and mode 3, MSB first; CS released when TRANS_DONE comes
++ */
++#define SCLK_PIN        12
++#define MOSI_PIN        11
++#define FSPICLK         101
++#define FSPID           103
++#define MISC_CK_IDLE    BIT(29)
++
++typedef struct {
++    int64_t t[64];
++    int level[64];
++    int n;
++} PinEdges;
++
++static void pin_edges(const char *vcd, int pin, int64_t t0, PinEdges *e)
++{
++    const char *p = strstr(vcd, "$enddefinitions");
++    int64_t now = 0;
++    g_assert(p);
++    e->n = 0;
++    for (p = strchr(p, '\n'); p && *p; p = strchr(p + 1, '\n')) {
++        if (p[1] == '#') {
++            now = g_ascii_strtoll(p + 2, NULL, 10);
++        } else if ((p[1] == '0' || p[1] == '1') && p[2] == '!' + pin && now >= t0 && e->n < 64) {
++            e->t[e->n] = now - t0;
++            e->level[e->n++] = p[1] - '0';
++        }
++    }
++}
++
++static void pins_mode(bool mode3)
++{
++    g_autofree char *path = NULL;
++    int fd = g_file_open_tmp("esp32s3-spi-XXXXXX.vcd", &path, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    QTestState *qts = qtest_initf("-machine esp32s3 "
++                                  "-global driver=esp32s3.gpio,property=la-file,value=%s "
++                                  "-global driver=esp32s3.gpio,property=la-pins,value=%u",
++                                  path, (unsigned)(BIT(SCLK_PIN) | BIT(MOSI_PIN) | BIT(CS_PIN)));
++    qtest_writel(qts, OUT_SEL(SCLK_PIN), FSPICLK);
++    qtest_writel(qts, OUT_SEL(MOSI_PIN), FSPID);
++    qtest_writel(qts, OUT_SEL(CS_PIN), FSPICS0);
++    qtest_writel(qts, SPI_CLK_GATE, 0x7);
++    qtest_writel(qts, SPI_CLOCK, (7 << 12) | (3 << 6) | 7);        /* 10 MHz */
++    qtest_writel(qts, SPI_MISC, 0x3E | (mode3 ? MISC_CK_IDLE : 0));
++    qtest_writel(qts, SPI_USER, USER_MOSI);
++    qtest_writel(qts, SPI_MS_DLEN, 7);
++    qtest_writel(qts, SPI_W0, 0xA5);
++    qtest_writel(qts, SPI_CMD, CMD_UPDATE);
++    int64_t t0 = qtest_clock_step(qts, 1000);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++    qtest_clock_step(qts, 799);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, 0);
++    qtest_clock_step(qts, 1);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    qtest_clock_step(qts, 1000);
++    qtest_quit(qts);
++
++    g_autofree char *vcd = NULL;
++    g_assert(g_file_get_contents(path, &vcd, NULL, NULL));
++    unlink(path);
++    PinEdges cs, clk, mosi;
++    pin_edges(vcd, CS_PIN, t0, &cs);
++    pin_edges(vcd, SCLK_PIN, t0, &clk);
++    pin_edges(vcd, MOSI_PIN, t0, &mosi);
++
++    /* CS: low at the start, high with TRANS_DONE 8 bits later */
++    g_assert_cmpint(cs.n, ==, 2);
++    g_assert_cmpint(cs.t[0], ==, 0);
++    g_assert_cmpint(cs.level[0], ==, 0);
++    g_assert_cmpint(cs.t[1], ==, 800);
++    g_assert_cmpint(cs.level[1], ==, 1);
++
++    /* SCLK: 8 cycles of 100 ns; mode 0 rises mid-bit, mode 3 falls at each bit's start */
++    const int idle = mode3, active = !idle;
++    int k = 0;
++    for (int b = 0; b < 8; b++) {
++        if (mode3) {
++            g_assert_cmpint(clk.t[k], ==, b * 100);
++            g_assert_cmpint(clk.level[k++], ==, active);
++            g_assert_cmpint(clk.t[k], ==, b * 100 + 50);
++            g_assert_cmpint(clk.level[k++], ==, idle);
++        } else {
++            g_assert_cmpint(clk.t[k], ==, b * 100 + 50);
++            g_assert_cmpint(clk.level[k++], ==, active);
++            g_assert_cmpint(clk.t[k], ==, b * 100 + 100);
++            g_assert_cmpint(clk.level[k++], ==, idle);
++        }
++    }
++    g_assert_cmpint(clk.n, ==, k);
++
++    /* MOSI: 0xA5 MSB first, each bit from its start (only its changes) */
++    int level = -1, m = 0;
++    for (int b = 0; b < 8; b++) {
++        const int bit = (0xA5 >> (7 - b)) & 1;
++        if (bit != level) {
++            g_assert_cmpint(mosi.t[m], ==, b * 100);
++            g_assert_cmpint(mosi.level[m++], ==, bit);
++            level = bit;
++        }
++    }
++    g_assert_cmpint(mosi.n, ==, m);
++}
++
++static void test_pins_mode0(void)
++{
++    pins_mode(false);
++}
++
++static void test_pins_mode3(void)
++{
++    pins_mode(true);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -224,5 +341,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/esp32s3/gpspi/timing_and_irq", test_timing_and_irq);
+     qtest_add_func("/esp32s3/gpspi/iomux_cs", test_iomux_cs);
+     qtest_add_func("/esp32s3/gpspi/dma", test_dma);
++    qtest_add_func("/esp32s3/gpspi/pins_mode0", test_pins_mode0);
++    qtest_add_func("/esp32s3/gpspi/pins_mode3", test_pins_mode3);
+     return g_test_run();
+ }
+-- 
+2.43.0
+
