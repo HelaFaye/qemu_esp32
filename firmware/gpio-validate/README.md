@@ -20,9 +20,13 @@ correct ([plan, section 4](../../docs/plan.md#4-gpio-waveforms-and-the-logic-ana
 | D8 | GPIO9 | 7: SPI SCLK; 8: I2C SCL |
 | D9 | GPIO10 | 7: SPI MOSI; 8: I2C SDA |
 
-GND to the board's GND. For the I2C segment, 4.7 kOhm from GPIO9 and GPIO10 to 3V3 (the
-internal pull-ups alone make slow edges). Check the pin numbers against your board's
-silkscreen.
+GND to the board's GND; nothing else. Pull-up resistors are optional: the app enables the
+chip's internal pull-ups (about 45 kOhm) on GPIO9/GPIO10 for I2C and on GPIO3 for the open
+drain segment. Without external ones (4.7 kOhm to 3V3) those lines' rising edges are slow
+(around 1 us with the analyzer's input capacitance): the I2C bytes still decode, but when
+comparing, the real rising edges on GPIO3, 9 and 10 in segments 8 and 9 come later than the
+emulator's ideal ones. Falling edges and the other segments aren't affected. Check the pin
+numbers against your board's silkscreen.
 
 The segments are listed at the top of [`main/main.c`](main/main.c). A pass runs once a
 second.
