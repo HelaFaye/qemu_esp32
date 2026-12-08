@@ -45,6 +45,17 @@ def test_read_vcd(tmp_path):
     assert c.duration == pytest.approx(10e-6)
 
 
+def test_window(tmp_path):
+    c = read_vcd(vcd(tmp_path)).window(1.2e-6, 5e-6)
+    # GPIO1 is high at 1.2 us, falls 0.3 us later; GPIO5 starts high, falls too
+    assert c.changes["GPIO1"] == [(0.0, 1), (pytest.approx(0.3e-6), 0)]
+    assert c.changes["GPIO5"] == [(0.0, 1), (pytest.approx(0.3e-6), 0)]
+    assert c.duration == pytest.approx(3.8e-6)
+    out = subprocess.run([sys.executable, os.path.join(HERE, "la.py"), "edges", vcd(tmp_path),
+                          "--window", "1.2e-6:5e-6"], capture_output=True, text=True, check=True)
+    assert "GPIO1           1 edges" in out.stdout
+
+
 def test_sr_round_trip_and_layout(tmp_path):
     c = read_vcd(vcd(tmp_path))
     out = str(tmp_path / "c.sr")

@@ -30,6 +30,16 @@ class Capture:
         """Times of the level changes on a channel (not its initial level)."""
         return [t for t, _ in self.changes[name][1:]]
 
+    def window(self, t0, t1):
+        """The part from t0 to t1 (seconds), its times from t0, its initial levels those
+        at t0."""
+        changes = {}
+        for n in self.names:
+            ch = [(0.0, self.level_at(n, t0))]
+            ch += [(t - t0, l) for t, l in self.changes[n][1:] if t0 < t <= t1]
+            changes[n] = ch
+        return Capture(self.names, changes, max(0.0, min(t1, self.duration) - t0))
+
     def level_at(self, name, t):
         lv = self.changes[name][0][1]
         for tc, l in self.changes[name]:

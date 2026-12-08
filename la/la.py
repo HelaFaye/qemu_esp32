@@ -36,8 +36,16 @@ def parse_map(s):
     return out
 
 
-def cmd_sr(a):
+def windowed(a):
     cap = read(a.capture)
+    if getattr(a, "window", None):
+        t0, t1 = (float(v) for v in a.window.split(":"))
+        cap = cap.window(t0, t1)
+    return cap
+
+
+def cmd_sr(a):
+    cap = windowed(a)
     m = parse_map(a.map)
     names = list(m) if m else cap.names
     write_sr(cap, a.out, rate=a.rate, names=names, rename=m)
@@ -45,7 +53,7 @@ def cmd_sr(a):
 
 
 def cmd_edges(a):
-    cap = read(a.capture)
+    cap = windowed(a)
     for n in cap.names:
         e = cap.edges(n)
         widths = [b - x for x, b in zip(e, e[1:])]
@@ -150,9 +158,11 @@ def main():
     s.add_argument("out")
     s.add_argument("--rate", type=float, default=24e6)
     s.add_argument("--map", help="NAME=LABEL,...: the channels to keep, renamed")
+    s.add_argument("--window", help="START:END in seconds: only that part, its times from START")
     s.set_defaults(fn=cmd_sr)
     e = sub.add_parser("edges")
     e.add_argument("capture")
+    e.add_argument("--window", help="START:END in seconds")
     e.set_defaults(fn=cmd_edges)
     c = sub.add_parser("compare")
     c.add_argument("real")
