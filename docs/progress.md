@@ -19,11 +19,18 @@ _Last updated: 2026-12-08 (America/Los_Angeles)_
 - `gpio-validate` (ESP-IDF 5.5.6) in QEMU, `--icount 2`: GPIO8 decodes to `55 55 48 69` at 115200 (8.68 us bits) and 1 Mbaud (1.00 us); delays 1.19/10.19/100.19/1000.24 us; sync 5.19 us.
 - gbagate devkit gate image (`firmware/gbagate/COMMIT`): its `qemu/accurate_boot.py` passes every check.
 
+### CI evidence (commit 76b199e)
+
+| Workflow | Run | Result |
+|---|---:|---|
+| Espressif QEMU patches | [47972009267](https://github.com/HelaFaye/qemu_esp32/actions/runs/47972009267) | **Passed** (the 35 patches, every configured qtest including `esp32s3-uart-wire-test`) |
+| Firmware in QEMU | [47972009246](https://github.com/HelaFaye/qemu_esp32/actions/runs/47972009246) | **Passed** |
+| Legacy ESP-IDF 4.1 examples | [47972009300](https://github.com/HelaFaye/qemu_esp32/actions/runs/47972009300) | **Passed** |
+
 ### Not verified
 
 - **No real-board capture yet.** The emulated numbers have not been compared with a SuperMini in PulseView; the 0.19 us `gpio_set_level()` overhead, interrupt latency (~1 us) and the 12 ns toggle burst are emulation-only.
-- CI on this branch head (to be checked after the push).
-- t-deck, t-display-s3, meshcore-bare and wifi-start were not re-run locally (no PlatformIO here); CI's firmware workflow runs them.
+- t-deck, t-display-s3, meshcore-bare and wifi-start were not re-run locally (no PlatformIO here); the Firmware in QEMU run above covers them.
 - UART: TX_IDLE_NUM's gap between bytes, RTS/DTR, IrDA and RXD from a pin are not modelled.
 
 ### Next
