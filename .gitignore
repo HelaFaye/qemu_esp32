@@ -5,6 +5,7 @@ build
 *.obj
 *.elf
 sdkconfig.*
+!sdkconfig.defaults
 qemu_flash
 *.bin
 

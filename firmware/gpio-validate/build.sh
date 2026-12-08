@@ -6,7 +6,14 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(mkdir -p "$1" && cd "$1" && pwd)
 B="$OUT/build"
-(cd "$HERE" && idf.py -B "$B" -DSDKCONFIG="$B/sdkconfig" build)
+(cd "$HERE" && idf.py -B "$B" -DIDF_TARGET=esp32s3 -DSDKCONFIG="$B/sdkconfig" build)
+# The image is for an ESP32-S3 with 4 MB of flash and its console on USB: refuse anything
+# else (a build without sdkconfig.defaults gave an ESP32 image with 2 MB)
+for want in 'CONFIG_IDF_TARGET="esp32s3"' CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y \
+            CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y; do
+    grep -qx "$want" "$B/sdkconfig" || { echo "build.sh: $want missing from the build's sdkconfig" >&2; exit 1; }
+done
+grep -q '^0x0 bootloader/bootloader.bin$' "$B/flash_args" || { echo "build.sh: not an ESP32-S3 layout" >&2; exit 1; }
 (cd "$B" && python -m esptool --chip esp32s3 merge_bin --flash_mode dio --flash_size 4MB \
     --fill-flash-size 4MB -o "$OUT/flash.bin" @flash_args)
 cp "$B/gpio_validate.elf" "$OUT/gpio-validate.elf"
