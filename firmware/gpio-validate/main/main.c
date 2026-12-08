@@ -246,8 +246,30 @@ static void seg_pulls(void)
     out(3, 0);
 }
 
+/* The wiring the README gives: analyzer channel Dn on GPIO n + 1 */
+static void print_pin_map(void)
+{
+    static const char *const carries[10] = {
+        "sync pulse before each segment",
+        "1 delays; 9 pull-up, pull-down",
+        "2 toggle burst; 9 open drain",
+        "3 interrupt source (reads its own output)",
+        "3 the interrupt handler's copy of GPIO4",
+        "4 LEDC",
+        "5 RMT WS2812",
+        "6 UART1 TX; 7 SPI CS",
+        "7 SPI SCLK; 8 I2C SCL",
+        "8 SPI MOSI; 8 I2C SDA",
+    };
+    printf("gpio-validate: pin map (analyzer channel = firmware GPIO: segments)\n");
+    for (int d = 0; d < 10; d++) {
+        printf("gpio-validate:   D%d = GPIO%d: %s\n", d, d + 1, carries[d]);
+    }
+}
+
 void app_main(void)
 {
+    print_pin_map();
     for (int p = 1; p <= 10; p++) {
         out(p, 0);
     }

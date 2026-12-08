@@ -6,7 +6,7 @@ analyzer's channels would be: D0-D9 at 24 MHz (la/la.py sr).
     capture.py FLASH.bin WORKDIR [--rate 24e6] [--icount SHIFT]
 
 WORKDIR/emulated.vcd (every edge, ns) and WORKDIR/emulated.sr (PulseView: File > Open).
---icount runs QEMU with -icount shift=SHIFT, so the CPU's own timing (the delay and
+--icount runs QEMU with -icount shift=SHIFT,sleep=off, so the CPU's own timing (the delay and
 burst segments) is instruction-counted rather than host-timed.
 """
 import argparse
@@ -34,7 +34,7 @@ def main():
     mask = sum(1 << n for n in PINS)
     extra = ["-global", "driver=esp32s3.gpio,property=la-pins,value=%d" % mask]
     if a.icount is not None:
-        extra += ["-icount", "shift=%d" % a.icount]
+        extra += ["-icount", "shift=%d,sleep=off" % a.icount]
     node = boot("esp32s3-supermini", a.flash, a.work, name="gpio-validate", extra=extra)
     try:
         # Exactly one pass, as a real capture triggered on D0: from the idle second

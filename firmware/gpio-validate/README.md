@@ -46,7 +46,9 @@ firmware/gpio-validate/capture.py out/flash.bin run      # run/emulated.sr, run/
 
 `run/emulated.sr` opens in PulseView beside the real capture, with the same channel names.
 Add `--icount 2` for instruction-counted CPU timing (about 4 ns an instruction, near the
-S3's 240 MHz).
+S3's 240 MHz); it runs `-icount shift=2,sleep=off`, so time spent idle jumps to the next
+timer instead of following the host clock (with `sleep=on` peripheral edges come out late).
+The console prints the pin map first (`D0 = GPIO1: ...`).
 
 ## Comparing, and what to correct
 
@@ -69,6 +71,7 @@ sigrok's decoders check the content on both captures:
 
 ## What the emulator puts on the pins today
 
-Segments 1, 2, 3 and 9 (GPIO writes, delays, interrupts, pulls and open drain). The
-peripherals' pins (segments 4-8) come as each gets waveforms; until then those channels
-stay flat in the emulated capture, and `compare` says so.
+Segments 1, 2, 3 and 9 (GPIO writes, delays, interrupts, pulls and open drain), and
+segment 6's UART1 TX (patch 0035). The other peripherals' pins (LEDC, RMT, SPI's clock and
+data, I2C) come as each gets waveforms; until then those channels show only the GPIO
+writes around them, and `compare` says so.
