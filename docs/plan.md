@@ -154,7 +154,7 @@ records pads in virtual time; PulseView opens its captures.
 | GP-SPI SCLK, MOSI (MISO in) | No: bytes move at bus level | Edges from the clock divider and mode, per bit |
 | I2C SCL/SDA | No | Start, bits, ACK, stop at the configured SCL timing |
 | UART TX (RX in) | TX: yes (0035), at the dividers' bit time; TX_DONE waits for the last stop bit | RX from a pin; TX_IDLE_NUM's gap |
-| LEDC | No | PWM from timer, divider, duty, fades |
+| LEDC | Yes (0037): PWM from the timer's clock, divider and resolution, HPOINT, DUTY and its fraction; fades and their interrupts | Periods under 100 ns; the real board's numbers |
 | RMT | TX: yes (0036), each symbol's levels at the group and channel clocks' tick; idle level, TX_STOP | The carrier; RX from a pin |
 | Button and encoder inputs | Yes (edges 2 ms apart, settable) | |
 
@@ -211,6 +211,10 @@ Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays 
 - **RMT** (segment 5) now reaches GPIO7: the WS2812 frame decodes to `0x123456`, highs
   400 and 800 ns, 1.3 us a bit. The model's tick had ignored the group clock divider: ESP-IDF's
   10 MHz resolution ran 8 times fast (0036).
+- **LEDC** (segment 4) now reaches GPIO6: 10 kHz at 25 % (25/75 us), 100 kHz at 50 % (5/5 us)
+  and 1 kHz at 50 % (500/500 us). The 100 kHz part lasts about 730 us, not the 200 asked for:
+  the PWM runs on while the driver reconfigures for the next setting (to compare with the
+  board).
 - **Run with `-icount shift=N,sleep=off`** for waveforms. With the default `sleep=on`, idle
   virtual time follows the host clock: a model's timer wakes tens of us late and its edges
   come out late and bunched (UART bits 24 us apart instead of 8.68). `capture.py --icount`

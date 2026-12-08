@@ -1,0 +1,1080 @@
+From da8686bc4126d8f06dbdd28699384263c22a552d Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
+Date: Tue, 8 Dec 2026 07:31:10 +0000
+Subject: [PATCH 37/37] esp32s3.ledc: the LED PWM controller, its PWM on the pins
+
+The S3's LEDC was a block of words that kept what was written. It is now
+a model (8 channels, 4 timers, the S3's low-speed group only) whose
+channels drive LEDC_LS_SIG_OUTn (the GPIO matrix's 73 + n).
+
+A timer counts 2^DUTY_RES ticks a period; a tick is the clock LEDC_CONF
+selects (APB_CLK from the clock device, RC_FAST or XTAL) over CLK_DIV
+(10.8 fixed point). A channel's pin goes high at HPOINT and low DUTY
+ticks later; DUTY's 4 fraction bits add one tick in that many periods
+of 16. With SIG_OUT_EN clear the pin is IDLE_LV. A channel's HPOINT,
+DUTY and CONF1 take effect on LOW_SPEED_UPDATE, from the next period; a
+timer's DUTY_RES and CLK_DIV on its LOW_SPEED_UPDATE or RST's release.
+DUTY_START starts a fade (DUTY_SCALE every DUTY_CYCLE periods, DUTY_NUM
+times, counted from the period it takes effect in), then
+DUTY_CHNG_END; each period end raises the timer's overflow interrupt,
+and OVF_CNT_EN counts them for the channel's OVF_CNT interrupt. DUTY_R
+reads the duty a fade has reached; the timers' VALUE their count.
+LOW_SPEED_UPDATE and the reset/update strobes read back as 0, as on the
+chip.
+
+A timer has events only while its output toggles or something waits on
+its period end; otherwise it keeps time and a register write picks it
+up again. Periods under 100 ns aren't drawn (the pin holds its longer
+level; logged once).
+
+esp32s3-ledc-test: PWM edges at their exact times, the fraction's
+dither, an update from the next period and a three-step fade with its
+interrupt, the overflow interrupt, the idle level and RST, VALUE.
+esp32s3-phy-test no longer checks LEDC as a plain register.
+---
+ hw/misc/esp32s3_ledc.c          | 596 ++++++++++++++++++++++++++++++++
+ hw/misc/meson.build             |   1 +
+ hw/xtensa/esp32s3.c             |  30 +-
+ include/hw/misc/esp32s3_ledc.h  |  68 ++++
+ tests/qtest/esp32s3-ledc-test.c | 223 ++++++++++++
+ tests/qtest/esp32s3-phy-test.c  |   6 +-
+ tests/qtest/meson.build         |   2 +-
+ 7 files changed, 911 insertions(+), 15 deletions(-)
+ create mode 100644 hw/misc/esp32s3_ledc.c
+ create mode 100644 include/hw/misc/esp32s3_ledc.h
+ create mode 100644 tests/qtest/esp32s3-ledc-test.c
+
+diff --git a/hw/misc/esp32s3_ledc.c b/hw/misc/esp32s3_ledc.c
+new file mode 100644
+index 0000000..9d4c3a6
+--- /dev/null
++++ b/hw/misc/esp32s3_ledc.c
+@@ -0,0 +1,596 @@
++/*
++ * ESP32-S3 LED PWM controller (LEDC): 8 channels, 4 timers (the S3 has the low-speed
++ * group only)
++ *
++ * A timer counts 2^DUTY_RES ticks a period; a tick is the clock LEDC_CONF selects
++ * (APB_CLK, RC_FAST or XTAL) divided by CLK_DIV (10.8 fixed point). A channel's pin
++ * (LEDC_LS_SIG_OUTn, the GPIO matrix's signal 73 + n) goes high when its timer reaches
++ * HPOINT and low DUTY ticks later; DUTY's 4 fractional bits add one tick in that many
++ * periods out of 16. With SIG_OUT_EN clear the pin is IDLE_LV.
++ *
++ * As on the chip, a channel's HPOINT, DUTY and CONF1 take effect when LOW_SPEED_UPDATE
++ * is written, from the next period; a timer's DUTY_RES and CLK_DIV when its
++ * LOW_SPEED_UPDATE is written or RST released. DUTY_START starts a fade: every
++ * DUTY_CYCLE periods the duty moves DUTY_SCALE up or down (DUTY_INC), DUTY_NUM times,
++ * then DUTY_CHNG_END. Each period end raises the timer's overflow interrupt, and
++ * OVF_CNT_EN counts them for the channel's OVF_CNT interrupt (OVF_NUM + 1 of them).
++ *
++ * Events: one per period for a timer whose output toggles or whose period end someone
++ * waits for (a fade, an interrupt, an overflow count); otherwise the timer keeps time
++ * without events, and a register write picks it up again. A period under 100 ns isn't
++ * drawn: such a channel's pin holds the level of its larger share (logged once).
++ *
++ * Not modelled: the gamma/fade RAM of later chips (the S3 has none), clock gating.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/misc/esp32s3_ledc.h"
++
++#define CH_STRIDE       0x14
++#define A_CH_CONF0      0x00
++#define A_CH_HPOINT     0x04
++#define A_CH_DUTY       0x08
++#define A_CH_CONF1      0x0c
++#define A_CH_DUTY_R     0x10
++#define A_TIMER_CONF(n) (0xa0 + 8 * (n))
++#define A_TIMER_VALUE(n) (0xa4 + 8 * (n))
++#define A_INT_RAW       0xc0
++#define A_INT_ST        0xc4
++#define A_INT_ENA       0xc8
++#define A_INT_CLR       0xcc
++#define A_CONF          0xd0
++#define A_DATE          0xfc
++
++#define CONF0_TIMER_SEL(v)  ((v) & 3)
++#define CONF0_SIG_OUT_EN    BIT(2)
++#define CONF0_IDLE_LV       BIT(3)
++#define CONF0_PARA_UP       BIT(4)
++#define CONF0_OVF_NUM(v)    (((v) >> 5) & 0x3ff)
++#define CONF0_OVF_CNT_EN    BIT(15)
++#define CONF0_OVF_CNT_RST   BIT(16)
++
++#define CONF1_SCALE(v)      ((v) & 0x3ff)
++#define CONF1_CYCLE(v)      (((v) >> 10) & 0x3ff)
++#define CONF1_NUM(v)        (((v) >> 20) & 0x3ff)
++#define CONF1_INC           BIT(30)
++#define CONF1_START         BIT(31)
++
++#define TCONF_RES(v)        ((v) & 0xf)
++#define TCONF_DIV(v)        (((v) >> 4) & 0x3ffff)
++#define TCONF_PAUSE         BIT(22)
++#define TCONF_RST           BIT(23)
++#define TCONF_PARA_UP       BIT(25)
++
++#define INT_TIMER_OVF(t)    BIT(t)
++#define INT_DUTY_END(c)     BIT(4 + (c))
++#define INT_OVF_CNT(c)      BIT(12 + (c))
++
++#define DUTY_MASK           0x7ffff
++#define DATE_RESET          0x19040200      /* LEDC_DATE's reset value */
++#define MIN_PERIOD_NS       100.0
++
++static void ledc_update_irq(ESP32S3LedcState *s)
++{
++    qemu_set_irq(s->irq, (s->int_raw & s->int_ena) != 0);
++}
++
++static double clk_hz(ESP32S3LedcState *s)
++{
++    switch (s->conf & 3) {
++    case 1:
++        return s->clock ? esp32s3_clock_apb_hz(s->clock) : 80e6;
++    case 2:
++        return ESP32S3_RC_FAST_HZ;
++    case 3:
++        return 40e6;
++    default:
++        return 0;           /* no clock selected: the timers stand still */
++    }
++}
++
++static uint32_t period_ticks(const ESP32S3LedcTimer *t)
++{
++    return 1u << (t->res ? t->res : 1);
++}
++
++static double period_ns(const ESP32S3LedcTimer *t)
++{
++    return period_ticks(t) * t->tick;
++}
++
++/* ---- the pins ---------------------------------------------------------------------- */
++
++static void wire_set(ESP32S3LedcChannel *c, bool level)
++{
++    if (level != c->level) {
++        c->level = level;
++        qemu_set_irq(*c->out, level);
++    }
++}
++
++static void wire_run(ESP32S3LedcChannel *c)
++{
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    while (c->wire_cnt) {
++        const ESP32S3LedcEdge *e = &c->wire[c->wire_rd];
++        if (e->t > now) {
++            timer_mod(&c->wire_timer, e->t);
++            return;
++        }
++        wire_set(c, e->level);
++        c->wire_rd = (c->wire_rd + 1) % ESP32S3_LEDC_WIRE_LEN;
++        c->wire_cnt--;
++    }
++}
++
++static void wire_timer_cb(void *opaque)
++{
++    wire_run(opaque);
++}
++
++static void wire_push(ESP32S3LedcChannel *c, double t, bool level)
++{
++    const bool last = c->wire_cnt ?
++        c->wire[(c->wire_rd + c->wire_cnt - 1) % ESP32S3_LEDC_WIRE_LEN].level : c->level;
++    if (last == level) {
++        return;
++    }
++    if (c->wire_cnt == ESP32S3_LEDC_WIRE_LEN) {
++        return;             /* can't happen: at most three changes are ahead */
++    }
++    c->wire[(c->wire_rd + c->wire_cnt) % ESP32S3_LEDC_WIRE_LEN] =
++        (ESP32S3LedcEdge){ .t = (int64_t)(t + 0.5), .level = level };
++    c->wire_cnt++;
++    if (c->wire_cnt == 1) {
++        wire_run(c);
++    }
++}
++
++/* Drop what hasn't reached the pin and set it now */
++static void wire_force(ESP32S3LedcChannel *c, bool level)
++{
++    wire_run(c);
++    timer_del(&c->wire_timer);
++    c->wire_cnt = 0;
++    wire_set(c, level);
++}
++
++/* ---- timers and channels ------------------------------------------------------------ */
++
++static bool timer_running(const ESP32S3LedcTimer *t)
++{
++    return t->running && t->tick > 0;
++}
++
++/* The channel's high time this period, in ticks, with the fraction's dither */
++static uint32_t channel_high(ESP32S3LedcChannel *c)
++{
++    uint32_t high = c->duty >> 4;
++    c->frac_acc += c->duty & 15;
++    if (c->frac_acc >= 16) {
++        c->frac_acc -= 16;
++        high++;
++    }
++    return high;
++}
++
++/* Does the channel's pin change within a period? */
++static bool channel_toggles(const ESP32S3LedcChannel *c, const ESP32S3LedcTimer *t)
++{
++    const uint32_t p = period_ticks(t);
++    if (!(c->conf0 & CONF0_SIG_OUT_EN) || c->hpoint >= p) {
++        return false;
++    }
++    return c->duty != 0 && (c->duty >> 4) < p;
++}
++
++static bool timer_needs_events(ESP32S3LedcState *s, int n)
++{
++    const ESP32S3LedcTimer *t = &s->timer[n];
++    if (!timer_running(t)) {
++        return false;
++    }
++    if (s->int_ena & INT_TIMER_OVF(n)) {
++        return true;
++    }
++    for (int i = 0; i < ESP32S3_LEDC_CHANNELS; i++) {
++        const ESP32S3LedcChannel *c = &s->ch[i];
++        if (CONF0_TIMER_SEL(c->conf0) != n) {
++            continue;
++        }
++        if (c->fading || (c->conf0 & CONF0_OVF_CNT_EN) || channel_toggles(c, t)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++/* The level a channel holds for a whole period, when it doesn't toggle */
++static bool channel_steady_level(const ESP32S3LedcChannel *c, const ESP32S3LedcTimer *t)
++{
++    if (!(c->conf0 & CONF0_SIG_OUT_EN)) {
++        return c->conf0 & CONF0_IDLE_LV;
++    }
++    if (c->hpoint >= period_ticks(t) || c->duty == 0) {
++        return 0;
++    }
++    return 1;
++}
++
++/* A period of timer n starts at t->period_start: its edges, fades and interrupts */
++static void timer_period(ESP32S3LedcState *s, int n, bool overflowed)
++{
++    ESP32S3LedcTimer *t = &s->timer[n];
++    const uint32_t p = period_ticks(t);
++    const double start = t->period_start;
++    const bool drawn = period_ns(t) >= MIN_PERIOD_NS;
++    static bool warned;
++
++    if (overflowed) {
++        s->int_raw |= INT_TIMER_OVF(n);
++    }
++    for (int i = 0; i < ESP32S3_LEDC_CHANNELS; i++) {
++        ESP32S3LedcChannel *c = &s->ch[i];
++        if (CONF0_TIMER_SEL(c->conf0) != n) {
++            continue;
++        }
++        if (overflowed && (c->conf0 & CONF0_OVF_CNT_EN) &&
++            ++c->ovf_count >= CONF0_OVF_NUM(c->conf0) + 1) {
++            c->ovf_count = 0;
++            s->int_raw |= INT_OVF_CNT(i);
++        }
++        if (overflowed && c->fading && ++c->fade_count >= MAX(c->fade_cycle, 1)) {
++            c->fade_count = 0;
++            const uint32_t step = c->fade_scale << 4;
++            if (c->fade_inc) {
++                c->duty = MIN(c->duty + step, DUTY_MASK);
++            } else {
++                c->duty = c->duty > step ? c->duty - step : 0;
++            }
++            if (--c->fade_num == 0) {
++                c->fading = false;
++                s->int_raw |= INT_DUTY_END(i);
++            }
++        }
++        if (!channel_toggles(c, t)) {
++            wire_push(c, start, channel_steady_level(c, t));
++            continue;
++        }
++        if (!drawn) {
++            if (!warned) {
++                warned = true;
++                qemu_log_mask(LOG_UNIMP, "esp32s3.ledc: a period under %.0f ns isn't drawn; "
++                              "the pin holds its longer level\n", MIN_PERIOD_NS);
++            }
++            wire_push(c, start, (c->duty >> 4) * 2 >= p);
++            continue;
++        }
++        const uint32_t high = channel_high(c);
++        if (high == 0) {
++            wire_push(c, start, 0);
++        } else if (high >= p) {
++            wire_push(c, start, 1);
++        } else {
++            wire_push(c, start + c->hpoint * t->tick, 1);
++            wire_push(c, start + (c->hpoint + high) * t->tick, 0);
++        }
++    }
++    ledc_update_irq(s);
++}
++
++static void timer_schedule(ESP32S3LedcState *s, int n)
++{
++    ESP32S3LedcTimer *t = &s->timer[n];
++    if (timer_needs_events(s, n)) {
++        timer_mod(&t->timer, (int64_t)ceil(t->period_start + period_ns(t)));
++    } else {
++        timer_del(&t->timer);
++    }
++}
++
++static void timer_cb(ESP32S3LedcState *s, int n)
++{
++    ESP32S3LedcTimer *t = &s->timer[n];
++    if (!timer_running(t)) {
++        return;
++    }
++    t->period_start += period_ns(t);
++    timer_period(s, n, true);
++    timer_schedule(s, n);
++}
++
++#define LEDC_TIMER_CB(n) \
++    static void ledc_timer##n(void *opaque) { timer_cb(opaque, n); }
++LEDC_TIMER_CB(0)
++LEDC_TIMER_CB(1)
++LEDC_TIMER_CB(2)
++LEDC_TIMER_CB(3)
++static void (*const timer_cbs[ESP32S3_LEDC_TIMERS])(void *) = {
++    ledc_timer0, ledc_timer1, ledc_timer2, ledc_timer3,
++};
++
++/* Bring a timer that ran without events up to the period now under way */
++static void timer_catch_up(ESP32S3LedcState *s, int n)
++{
++    ESP32S3LedcTimer *t = &s->timer[n];
++    if (!timer_running(t) || timer_pending(&t->timer)) {
++        return;
++    }
++    const double now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    const double len = period_ns(t);
++    if (now >= t->period_start + len) {
++        t->period_start += floor((now - t->period_start) / len) * len;
++    }
++}
++
++/* After a write that may change what a timer has to do */
++static void timer_refresh(ESP32S3LedcState *s, int n)
++{
++    timer_catch_up(s, n);
++    if (timer_running(&s->timer[n]) && !timer_pending(&s->timer[n].timer)) {
++        timer_schedule(s, n);
++    }
++}
++
++/* (Re)start a timer: its settings take effect and a period starts now */
++static void timer_start(ESP32S3LedcState *s, int n)
++{
++    ESP32S3LedcTimer *t = &s->timer[n];
++    const uint32_t v = t->conf_reg;
++    const double hz = clk_hz(s);
++
++    t->res = TCONF_RES(v);
++    t->div = TCONF_DIV(v);
++    t->tick = (hz > 0 && t->div >= 256) ? 1e9 * (t->div / 256.0) / hz : 0;
++    t->running = !(v & (TCONF_RST | TCONF_PAUSE));
++    timer_del(&t->timer);
++    if (!timer_running(t)) {
++        return;
++    }
++    t->period_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    timer_period(s, n, false);
++    timer_schedule(s, n);
++}
++
++static void timer_write(ESP32S3LedcState *s, int n, uint32_t v)
++{
++    ESP32S3LedcTimer *t = &s->timer[n];
++    const uint32_t old = t->conf_reg;
++    t->conf_reg = v & ~TCONF_PARA_UP;
++    if ((v & TCONF_RST) || (v & TCONF_PAUSE)) {
++        timer_catch_up(s, n);
++        t->running = false;
++        timer_del(&t->timer);
++        return;
++    }
++    if ((old & (TCONF_RST | TCONF_PAUSE)) || (v & TCONF_PARA_UP) || !t->running) {
++        timer_start(s, n);
++    }
++}
++
++/* LOW_SPEED_UPDATE: the channel's HPOINT, DUTY and CONF1 take effect from the next period */
++static void channel_update(ESP32S3LedcState *s, int i)
++{
++    ESP32S3LedcChannel *c = &s->ch[i];
++    c->hpoint = c->hpoint_reg & 0x3fff;
++    c->duty = c->duty_reg & DUTY_MASK;
++    if (c->conf1 & CONF1_START) {
++        c->fade_num = CONF1_NUM(c->conf1);
++        c->fade_cycle = CONF1_CYCLE(c->conf1);
++        c->fade_scale = CONF1_SCALE(c->conf1);
++        c->fade_inc = c->conf1 & CONF1_INC;
++        /* Counted from the period the update takes effect in: the overflow that
++         * starts it doesn't count */
++        c->fade_count = UINT32_MAX;
++        c->fading = c->fade_num != 0;
++        c->conf1 &= ~CONF1_START;
++    }
++}
++
++static void channel_conf0(ESP32S3LedcState *s, int i, uint32_t v)
++{
++    ESP32S3LedcChannel *c = &s->ch[i];
++    const int old_timer = CONF0_TIMER_SEL(c->conf0);
++    c->conf0 = v & ~(CONF0_PARA_UP | CONF0_OVF_CNT_RST);
++    if (v & CONF0_OVF_CNT_RST) {
++        c->ovf_count = 0;
++    }
++    if (v & CONF0_PARA_UP) {
++        channel_update(s, i);
++    }
++    const int n = CONF0_TIMER_SEL(c->conf0);
++    if (!(c->conf0 & CONF0_SIG_OUT_EN)) {
++        wire_force(c, c->conf0 & CONF0_IDLE_LV);
++    } else if (!timer_running(&s->timer[n])) {
++        wire_force(c, 0);
++    } else if (!timer_pending(&s->timer[n].timer) && !channel_toggles(c, &s->timer[n])) {
++        /* The timer has no events: a steady level takes effect now, not next period */
++        wire_force(c, channel_steady_level(c, &s->timer[n]));
++    }
++    timer_refresh(s, n);
++    if (old_timer != n) {
++        timer_refresh(s, old_timer);
++    }
++}
++
++/* ---- registers ---------------------------------------------------------------------- */
++
++static uint64_t ledc_read(void *opaque, hwaddr addr, unsigned size)
++{
++    ESP32S3LedcState *s = ESP32S3_LEDC(opaque);
++
++    if (addr < ESP32S3_LEDC_CHANNELS * CH_STRIDE) {
++        ESP32S3LedcChannel *c = &s->ch[addr / CH_STRIDE];
++        switch (addr % CH_STRIDE) {
++        case A_CH_CONF0:
++            return c->conf0;
++        case A_CH_HPOINT:
++            return c->hpoint_reg;
++        case A_CH_DUTY:
++            return c->duty_reg;
++        case A_CH_CONF1:
++            return c->conf1;
++        default:
++            return c->duty;                 /* DUTY_R: the duty now, fades included */
++        }
++    }
++    switch (addr) {
++    case A_TIMER_CONF(0) ... A_TIMER_VALUE(ESP32S3_LEDC_TIMERS - 1): {
++        const int n = (addr - A_TIMER_CONF(0)) / 8;
++        ESP32S3LedcTimer *t = &s->timer[n];
++        if (addr == A_TIMER_CONF(n)) {
++            return t->conf_reg;
++        }
++        if (!timer_running(t)) {
++            return 0;
++        }
++        const double now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        const double into = fmod(now - t->period_start, period_ns(t));
++        return (uint32_t)(into / t->tick) & (period_ticks(t) - 1);
++    }
++    case A_INT_RAW:
++        return s->int_raw;
++    case A_INT_ST:
++        return s->int_raw & s->int_ena;
++    case A_INT_ENA:
++        return s->int_ena;
++    case A_CONF:
++        return s->conf;
++    case A_DATE:
++        return DATE_RESET;
++    default:
++        return 0;
++    }
++}
++
++static void ledc_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    ESP32S3LedcState *s = ESP32S3_LEDC(opaque);
++    const uint32_t v = value;
++
++    if (addr < ESP32S3_LEDC_CHANNELS * CH_STRIDE) {
++        const int i = addr / CH_STRIDE;
++        ESP32S3LedcChannel *c = &s->ch[i];
++        switch (addr % CH_STRIDE) {
++        case A_CH_CONF0:
++            channel_conf0(s, i, v);
++            break;
++        case A_CH_HPOINT:
++            c->hpoint_reg = v & 0x3fff;
++            break;
++        case A_CH_DUTY:
++            c->duty_reg = v & DUTY_MASK;
++            break;
++        case A_CH_CONF1:
++            c->conf1 = v;
++            break;
++        default:
++            break;                          /* DUTY_R is read-only */
++        }
++        return;
++    }
++    switch (addr) {
++    case A_TIMER_CONF(0) ... A_TIMER_VALUE(ESP32S3_LEDC_TIMERS - 1): {
++        const int n = (addr - A_TIMER_CONF(0)) / 8;
++        if (addr == A_TIMER_CONF(n)) {
++            timer_write(s, n, v);
++        }
++        break;
++    }
++    case A_INT_ENA:
++        s->int_ena = v & 0xfffff;
++        ledc_update_irq(s);
++        for (int n = 0; n < ESP32S3_LEDC_TIMERS; n++) {
++            timer_refresh(s, n);
++        }
++        break;
++    case A_INT_CLR:
++        s->int_raw &= ~v;
++        ledc_update_irq(s);
++        break;
++    case A_CONF:
++        s->conf = v & (3 | BIT(31));
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps ledc_ops = {
++    .read = ledc_read,
++    .write = ledc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void ledc_reset(DeviceState *dev)
++{
++    ESP32S3LedcState *s = ESP32S3_LEDC(dev);
++    for (int n = 0; n < ESP32S3_LEDC_TIMERS; n++) {
++        ESP32S3LedcTimer *t = &s->timer[n];
++        timer_del(&t->timer);
++        t->conf_reg = 0;
++        t->res = t->div = 0;
++        t->running = false;
++        t->tick = 0;
++    }
++    for (int i = 0; i < ESP32S3_LEDC_CHANNELS; i++) {
++        ESP32S3LedcChannel *c = &s->ch[i];
++        c->conf0 = c->hpoint_reg = c->duty_reg = c->conf1 = 0;
++        c->hpoint = c->duty = 0;
++        c->fading = false;
++        c->frac_acc = c->ovf_count = 0;
++        wire_force(c, 0);
++    }
++    s->int_raw = s->int_ena = s->conf = 0;
++    qemu_irq_lower(s->irq);
++}
++
++static void ledc_init(Object *obj)
++{
++    ESP32S3LedcState *s = ESP32S3_LEDC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &ledc_ops, s, TYPE_ESP32S3_LEDC, 0x100);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    qdev_init_gpio_out_named(DEVICE(obj), s->sig_out, ESP32S3_LEDC_SIG_OUT,
++                             ESP32S3_LEDC_CHANNELS);
++    for (int n = 0; n < ESP32S3_LEDC_TIMERS; n++) {
++        timer_init_ns(&s->timer[n].timer, QEMU_CLOCK_VIRTUAL, timer_cbs[n], s);
++    }
++    for (int i = 0; i < ESP32S3_LEDC_CHANNELS; i++) {
++        timer_init_ns(&s->ch[i].wire_timer, QEMU_CLOCK_VIRTUAL, wire_timer_cb, &s->ch[i]);
++        s->ch[i].out = &s->sig_out[i];
++    }
++}
++
++static void ledc_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    device_class_set_legacy_reset(dc, ledc_reset);
++}
++
++static const TypeInfo ledc_info = {
++    .name = TYPE_ESP32S3_LEDC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ESP32S3LedcState),
++    .instance_init = ledc_init,
++    .class_init = ledc_class_init,
++};
++
++static void ledc_register_types(void)
++{
++    type_register_static(&ledc_info);
++}
++
++type_init(ledc_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index e46019c..7ce6971 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -268,6 +268,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+   'esp32s3_rtc_cntl.c',
+   'esp32s3_rng.c',
+   'esp32s3_rmt.c',
++  'esp32s3_ledc.c',
+   'esp32s3_sdr.c',
+   'esp32s3_pms.c',
+   'esp_hmac.c',
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index f68ef27..495eb7e 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -51,6 +51,7 @@
+ #include "hw/char/esp32s3_uart.h"
+ #include "hw/misc/esp32s3_rng.h"
+ #include "hw/misc/esp32s3_rmt.h"
++#include "hw/misc/esp32s3_ledc.h"
+ #include "hw/misc/esp32s3_sdr.h"
+ 
+ #include "hw/nvram/esp32s3_efuse.h"
+@@ -136,6 +137,7 @@ typedef struct Esp32s3SocState {
+     ESP32S3I2CState i2c[2];
+     Esp32s3RngState rng;
+     ESP32S3RmtState rmt;                /* RMT: the transmit side */
++    ESP32S3LedcState ledc;              /* LED PWM */
+     ESP32S3SdrState sdr;                /* The radio's dump engine: raw I/Q */
+     Esp32S3TWAIState twai;
+ 
+@@ -654,13 +656,8 @@ static void esp32s3_soc_realize(DeviceState *dev, Error **errp)
+ /* The Wi-Fi MAC (0x60033000): kept too. No frames move: Wi-Fi starts, and finds nothing */
+ #define ESP32S3_MAC_BLOCK_START        0x60033000
+ #define ESP32S3_MAC_BLOCK_WORDS        2048
+-/* LEDC (PWM): kept, so its drivers read back their timers' dividers and resolutions (a
+- * frequency read divides by them); no waveform reaches the pins yet */
+-#define ESP32S3_LEDC_BLOCK_START       0x60019000
+-#define ESP32S3_LEDC_BLOCK_WORDS       64
+ static uint32_t esp32s3_ana_block[ESP32S3_ANA_BLOCK_WORDS + ESP32S3_SENS_BLOCK_WORDS +
+-                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS +
+-                                  ESP32S3_LEDC_BLOCK_WORDS];
++                                  ESP32S3_BB_BLOCK_WORDS + ESP32S3_MAC_BLOCK_WORDS];
+ 
+ /*
+  * Status bits the PHY's calibrations poll for "done" (found by halting a stuck start-up
+@@ -693,11 +690,6 @@ static bool esp32s3_ana_word(hwaddr a, unsigned *i)
+              (a - ESP32S3_MAC_BLOCK_START) / 4;
+         return true;
+     }
+-    if (a >= ESP32S3_LEDC_BLOCK_START && a < ESP32S3_LEDC_BLOCK_START + 4 * ESP32S3_LEDC_BLOCK_WORDS) {
+-        *i = ESP32S3_ANA_BLOCK_WORDS + ESP32S3_SENS_BLOCK_WORDS + ESP32S3_BB_BLOCK_WORDS +
+-             ESP32S3_MAC_BLOCK_WORDS + (a - ESP32S3_LEDC_BLOCK_START) / 4;
+-        return true;
+-    }
+     return false;
+ }
+ 
+@@ -924,6 +916,7 @@ static void esp32s3_machine_init(MachineState *machine)
+     object_initialize_child(OBJECT(ss), "i2c1", &ss->i2c[1], TYPE_ESP32S3_I2C);
+     object_initialize_child(OBJECT(ss), "rng", &ss->rng, TYPE_ESP32S3_RNG);
+     object_initialize_child(OBJECT(ss), "rmt", &ss->rmt, TYPE_ESP32S3_RMT);
++    object_initialize_child(OBJECT(ss), "ledc", &ss->ledc, TYPE_ESP32S3_LEDC);
+     object_initialize_child(OBJECT(ss), "sdr", &ss->sdr, TYPE_ESP32S3_SDR);
+ 
+     object_initialize_child(OBJECT(ss), "clock", &ss->clock, TYPE_ESP32S3_CLOCK);
+@@ -1258,6 +1251,21 @@ static void esp32s3_machine_init(MachineState *machine)
+         }
+     }
+ 
++    /* LEDC: PWM on the pins (LEDC_LS_SIG_OUTn: the GPIO matrix's 73 + n) */
++    {
++        ss->ledc.clock = &ss->clock;
++        sysbus_realize(SYS_BUS_DEVICE(&ss->ledc), &error_fatal);
++        memory_region_add_subregion_overlap(sys_mem, DR_REG_LEDC_BASE,
++                                            sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->ledc), 0), 0);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&ss->ledc), 0,
++                           qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_LEDC_INTR_SOURCE));
++        for (int n = 0; n < ESP32S3_LEDC_CHANNELS; n++) {
++            qdev_connect_gpio_out_named(DEVICE(&ss->ledc), ESP32S3_LEDC_SIG_OUT, n,
++                                        qdev_get_gpio_in_named(DEVICE(&ss->gpio),
++                                                               ESP32S3_GPIO_SIG_OUT, 73 + n));
++        }
++    }
++
+     /* The radio as an SDR: the MAC's dump engine and the SRAM bank it writes, above the
+      * general I/O block and the PMS (esp32s3_sdr.c) */
+     {
+diff --git a/include/hw/misc/esp32s3_ledc.h b/include/hw/misc/esp32s3_ledc.h
+new file mode 100644
+index 0000000..6e8c2e4
+--- /dev/null
++++ b/include/hw/misc/esp32s3_ledc.h
+@@ -0,0 +1,68 @@
++/*
++ * ESP32-S3 LED PWM controller (LEDC)
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#pragma once
++
++#include "hw/sysbus.h"
++#include "qemu/timer.h"
++#include "hw/xtensa/esp32s3_clk.h"
++
++#define TYPE_ESP32S3_LEDC "esp32s3.ledc"
++#define ESP32S3_LEDC(obj) OBJECT_CHECK(ESP32S3LedcState, (obj), TYPE_ESP32S3_LEDC)
++
++#define ESP32S3_LEDC_CHANNELS   8
++#define ESP32S3_LEDC_TIMERS     4
++#define ESP32S3_LEDC_WIRE_LEN   8       /* level changes queued per channel */
++
++/* Output GPIOs: each channel's pin signal (LEDC_LS_SIG_OUTn, GPIO matrix 73 + n) */
++#define ESP32S3_LEDC_SIG_OUT    "sig-out"
++
++typedef struct ESP32S3LedcEdge {
++    int64_t t;
++    bool level;
++} ESP32S3LedcEdge;
++
++typedef struct ESP32S3LedcChannel {
++    /* Registers as written */
++    uint32_t conf0, hpoint_reg, duty_reg, conf1;
++    /* Latched by LOW_SPEED_UPDATE, in effect from the next period */
++    uint32_t hpoint, duty;          /* duty: 19 bits, 4 of them fraction */
++    bool fading;                    /* DUTY_START latched: duty_num steps to go */
++    uint32_t fade_num, fade_cycle, fade_scale, fade_count;
++    bool fade_inc;
++    uint32_t frac_acc;              /* the fraction's dither, in sixteenths */
++    uint32_t ovf_count;
++    /* The pin */
++    ESP32S3LedcEdge wire[ESP32S3_LEDC_WIRE_LEN];
++    uint32_t wire_rd, wire_cnt;
++    QEMUTimer wire_timer;
++    bool level;
++    qemu_irq *out;
++} ESP32S3LedcChannel;
++
++typedef struct ESP32S3LedcTimer {
++    uint32_t conf_reg;              /* as written */
++    uint32_t res, div;              /* in effect (div: 10.8 fixed point) */
++    bool running;
++    double period_start;            /* virtual ns */
++    double tick;                    /* ns */
++    QEMUTimer timer;                /* each period's start */
++} ESP32S3LedcTimer;
++
++typedef struct ESP32S3LedcState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    qemu_irq sig_out[ESP32S3_LEDC_CHANNELS];
++
++    ESP32S3LedcChannel ch[ESP32S3_LEDC_CHANNELS];
++    ESP32S3LedcTimer timer[ESP32S3_LEDC_TIMERS];
++    uint32_t int_raw, int_ena, conf;
++
++    ESP32S3ClockState *clock;       /* for APB_CLK; NULL: 80 MHz */
++} ESP32S3LedcState;
+diff --git a/tests/qtest/esp32s3-ledc-test.c b/tests/qtest/esp32s3-ledc-test.c
+new file mode 100644
+index 0000000..149077b
+--- /dev/null
++++ b/tests/qtest/esp32s3-ledc-test.c
+@@ -0,0 +1,223 @@
++/*
++ * QTest for the ESP32-S3 LEDC: PWM on a pin through the GPIO matrix (recorded by the
++ * logic analyzer), from a timer's clock, divider and resolution and a channel's HPOINT
++ * and DUTY; the duty's fraction; updates from the next period; fades and their end
++ * interrupt; the timer overflow interrupt; the idle level; the timer's count.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "libqtest.h"
++
++#define LEDC            0x60019000
++#define CH_CONF0(c)     (LEDC + 0x14 * (c) + 0x00)
++#define CH_HPOINT(c)    (LEDC + 0x14 * (c) + 0x04)
++#define CH_DUTY(c)      (LEDC + 0x14 * (c) + 0x08)
++#define CH_CONF1(c)     (LEDC + 0x14 * (c) + 0x0c)
++#define CH_DUTY_R(c)    (LEDC + 0x14 * (c) + 0x10)
++#define TIMER_CONF(n)   (LEDC + 0xa0 + 8 * (n))
++#define TIMER_VALUE(n)  (LEDC + 0xa4 + 8 * (n))
++#define INT_RAW         (LEDC + 0xc0)
++#define INT_ENA         (LEDC + 0xc8)
++#define INT_CLR         (LEDC + 0xcc)
++#define CONF            (LEDC + 0xd0)
++#define DATE            (LEDC + 0xfc)
++
++#define SIG_OUT_EN      BIT(2)
++#define IDLE_LV         BIT(3)
++#define PARA_UP         BIT(4)
++#define T_PARA_UP       BIT(25)
++#define T_RST           BIT(23)
++#define DUTY_START      BIT(31)
++#define DUTY_INC        BIT(30)
++#define CONF1(num, cycle, scale) (((uint32_t)(num) << 20) | ((uint32_t)(cycle) << 10) | (scale))
++
++#define GPIO_OUT_SEL(n) (0x60004000 + 0x554 + 4 * (n))
++#define LEDC_SIG_OUT0   73
++#define PIN             6
++
++/* APB (80 MHz) / 5: a 62.5 ns tick; 8 bits: a 16 us period */
++#define TICK_NS         62.5
++#define PERIOD_NS       16000
++
++typedef struct {
++    int64_t t[512];
++    int level[512];
++    int n;
++} Edges;
++
++static void read_edges(const char *path, int64_t t0, Edges *e)
++{
++    g_autofree char *vcd = NULL;
++    g_assert(g_file_get_contents(path, &vcd, NULL, NULL));
++    const char *p = strstr(vcd, "$enddefinitions");
++    int64_t now = 0;
++    g_assert(p);
++    e->n = 0;
++    for (p = strchr(p, '\n'); p && *p; p = strchr(p + 1, '\n')) {
++        if (p[1] == '#') {
++            now = g_ascii_strtoll(p + 2, NULL, 10);
++        } else if ((p[1] == '0' || p[1] == '1') && p[2] == '!' + PIN && now >= t0 &&
++                   e->n < 512) {
++            e->t[e->n] = now - t0;
++            e->level[e->n++] = p[1] - '0';
++        }
++    }
++}
++
++static QTestState *start(char **path)
++{
++    int fd = g_file_open_tmp("esp32s3-ledc-XXXXXX.vcd", path, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    QTestState *qts = qtest_initf("-machine esp32s3 "
++                                  "-global driver=esp32s3.gpio,property=la-file,value=%s "
++                                  "-global driver=esp32s3.gpio,property=la-pins,value=%u",
++                                  *path, 1u << PIN);
++    qtest_writel(qts, GPIO_OUT_SEL(PIN), LEDC_SIG_OUT0);
++    qtest_writel(qts, CONF, 1 | BIT(31));                    /* APB_CLK */
++    return qts;
++}
++
++/* Channel 0 on timer 0: HPOINT, DUTY (with its 4 fraction bits), output on */
++static void channel(QTestState *qts, uint32_t hpoint, uint32_t duty16, uint32_t conf1)
++{
++    qtest_writel(qts, CH_HPOINT(0), hpoint);
++    qtest_writel(qts, CH_DUTY(0), duty16);
++    qtest_writel(qts, CH_CONF1(0), conf1);
++    qtest_writel(qts, CH_CONF0(0), SIG_OUT_EN | PARA_UP);
++}
++
++static int64_t timer_go(QTestState *qts)
++{
++    int64_t t0 = qtest_clock_step(qts, 1000);
++    qtest_writel(qts, TIMER_CONF(0), 8 | (5 * 256) << 4 | T_PARA_UP);
++    return t0;
++}
++
++static void finish(QTestState *qts, char *path, int64_t t0, Edges *e)
++{
++    qtest_quit(qts);
++    read_edges(path, t0, e);
++    unlink(path);
++    g_free(path);
++}
++
++/* High from HPOINT for DUTY ticks, every period, at the exact times */
++static void test_pwm(void)
++{
++    char *path;
++    QTestState *qts = start(&path);
++    g_assert_cmphex(qtest_readl(qts, DATE), ==, 0x19040200);
++    channel(qts, 16, 64 << 4, DUTY_START | CONF1(1, 1, 0));
++    int64_t t0 = timer_go(qts);
++    qtest_clock_step(qts, 3 * PERIOD_NS + 100);
++    /* The timer counts: 100 ns into the fourth period is tick 1 */
++    g_assert_cmpuint(qtest_readl(qts, TIMER_VALUE(0)), ==, 1);
++    Edges e;
++    finish(qts, path, t0, &e);
++    g_assert_cmpint(e.n, ==, 6);                            /* the fourth's high is at 49 us */
++    for (int k = 0; k < 3; k++) {
++        g_assert_cmpint(e.level[2 * k], ==, 1);
++        g_assert_cmpint(e.t[2 * k], ==, k * PERIOD_NS + 16 * TICK_NS);
++        g_assert_cmpint(e.level[2 * k + 1], ==, 0);
++        g_assert_cmpint(e.t[2 * k + 1], ==, k * PERIOD_NS + (16 + 64) * TICK_NS);
++    }
++}
++
++/* DUTY's fraction: 64 + 8/16 ticks is 65 in every other period */
++static void test_fraction(void)
++{
++    char *path;
++    QTestState *qts = start(&path);
++    channel(qts, 0, (64 << 4) | 8, 0);
++    int64_t t0 = timer_go(qts);
++    qtest_clock_step(qts, 4 * PERIOD_NS - 100);
++    Edges e;
++    finish(qts, path, t0, &e);
++    g_assert_cmpint(e.n, ==, 8);
++    int64_t sum = 0;
++    for (int k = 0; k < 4; k++) {
++        g_assert_cmpint(e.t[2 * k], ==, k * PERIOD_NS);
++        const int64_t high = e.t[2 * k + 1] - e.t[2 * k];
++        /* The VCD has whole ns: 65 ticks (4062.5 ns) round */
++        g_assert(llabs(high - (int64_t)(64 * TICK_NS)) <= 1 ||
++                 llabs(high - (int64_t)(65 * TICK_NS)) <= 1);
++        sum += high;
++    }
++    g_assert_cmpint(llabs(sum - (int64_t)((4 * 64 + 2) * TICK_NS)), <=, 2);
++}
++
++/* An update takes effect from the next period; a fade steps every DUTY_CYCLE periods
++ * and raises DUTY_CHNG_END after DUTY_NUM steps; each period end raises the timer's
++ * overflow interrupt */
++static void test_update_and_fade(void)
++{
++    char *path;
++    QTestState *qts = start(&path);
++    qtest_writel(qts, INT_ENA, BIT(0) | BIT(4));
++    channel(qts, 0, 32 << 4, 0);
++    int64_t t0 = timer_go(qts);
++    qtest_clock_step(qts, PERIOD_NS / 2);                   /* mid-period */
++    g_assert_cmphex(qtest_readl(qts, INT_RAW) & BIT(0), ==, 0);
++    /* From 32 ticks, +16 every 2 periods, 3 times: 48, 64, 80 */
++    qtest_writel(qts, CH_DUTY(0), 32 << 4);
++    qtest_writel(qts, CH_CONF1(0), DUTY_START | DUTY_INC | CONF1(3, 2, 16));
++    qtest_writel(qts, CH_CONF0(0), SIG_OUT_EN | PARA_UP);
++    qtest_clock_step(qts, PERIOD_NS / 2);                   /* the second period starts */
++    g_assert_cmphex(qtest_readl(qts, INT_RAW) & BIT(0), ==, BIT(0));
++    qtest_writel(qts, INT_CLR, BIT(0));
++    qtest_clock_step(qts, 5 * PERIOD_NS);
++    g_assert_cmphex(qtest_readl(qts, INT_RAW) & BIT(4), ==, 0);
++    g_assert_cmpuint(qtest_readl(qts, CH_DUTY_R(0)), ==, 64 << 4);
++    qtest_clock_step(qts, PERIOD_NS);
++    g_assert_cmphex(qtest_readl(qts, INT_RAW) & BIT(4), ==, BIT(4));
++    g_assert_cmpuint(qtest_readl(qts, CH_DUTY_R(0)), ==, 80 << 4);
++    qtest_clock_step(qts, PERIOD_NS / 2);                   /* the last high's end */
++    Edges e;
++    finish(qts, path, t0, &e);
++    /* Highs per period: 32, 32, 32, 48, 48, 64, 64, 80 */
++    static const int want[] = { 32, 32, 32, 48, 48, 64, 64, 80 };
++    g_assert_cmpint(e.n, >=, 16);
++    for (int k = 0; k < 8; k++) {
++        g_assert_cmpint(e.t[2 * k], ==, k * PERIOD_NS);
++        g_assert_cmpint(e.t[2 * k + 1] - e.t[2 * k], ==, want[k] * TICK_NS);
++    }
++}
++
++/* SIG_OUT_EN clear: the pin is IDLE_LV at once; a timer held in reset stops */
++static void test_idle(void)
++{
++    char *path;
++    QTestState *qts = start(&path);
++    channel(qts, 0, 128 << 4, 0);
++    int64_t t0 = timer_go(qts);
++    qtest_clock_step(qts, PERIOD_NS + 1000);
++    qtest_writel(qts, CH_CONF0(0), IDLE_LV);
++    qtest_clock_step(qts, PERIOD_NS);
++    qtest_writel(qts, CH_CONF0(0), 0);
++    qtest_writel(qts, TIMER_CONF(0), 8 | (5 * 256) << 4 | T_RST);
++    g_assert_cmpuint(qtest_readl(qts, TIMER_VALUE(0)), ==, 0);
++    qtest_clock_step(qts, PERIOD_NS);
++    Edges e;
++    finish(qts, path, t0, &e);
++    /* 1 @0, 0 @8000, 1 @16000, idle 1 from 17000 (no change), 0 @33000 */
++    g_assert_cmpint(e.n, ==, 4);
++    g_assert_cmpint(e.t[2], ==, PERIOD_NS);
++    g_assert_cmpint(e.level[3], ==, 0);
++    g_assert_cmpint(e.t[3], ==, 2 * PERIOD_NS + 1000);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/esp32s3/ledc/pwm", test_pwm);
++    qtest_add_func("/esp32s3/ledc/fraction", test_fraction);
++    qtest_add_func("/esp32s3/ledc/update_and_fade", test_update_and_fade);
++    qtest_add_func("/esp32s3/ledc/idle", test_idle);
++    return g_test_run();
++}
+diff --git a/tests/qtest/esp32s3-phy-test.c b/tests/qtest/esp32s3-phy-test.c
+index 720636e..e06735a 100644
+--- a/tests/qtest/esp32s3-phy-test.c
++++ b/tests/qtest/esp32s3-phy-test.c
+@@ -3,7 +3,8 @@
+  * it: the analog, SENS, baseband and MAC blocks keep what's written (the analog I2C
+  * master's command words address the analog registers, which keep it); the PHY's
+  * calibrations (peak detector, TX DC offset, IQ estimation), the temperature sensor, the
+- * MAC's reset and SAR ADC conversions read as done. LEDC keeps what's written too.
++ * MAC's reset and SAR ADC conversions read as done. (LEDC, once kept here too, has its
++ * own model and test: esp32s3-ledc-test.)
+  *
+  * This program is free software; you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License version 2 or
+@@ -17,8 +18,7 @@
+ static void test_kept(void)
+ {
+     QTestState *qts = qtest_init("-machine esp32s3");
+-    const uint32_t regs[] = { 0x6000E044, 0x60008800 + 0x40, 0x60006144, 0x60033c34,
+-                              0x600190A0 /* LEDC timer 0's divider */ };
++    const uint32_t regs[] = { 0x6000E044, 0x60008800 + 0x40, 0x60006144, 0x60033c34 };
+     for (unsigned i = 0; i < ARRAY_SIZE(regs); i++) {
+         qtest_writel(qts, regs[i], 0x12345678);
+         g_assert_cmphex(qtest_readl(qts, regs[i]), ==, 0x12345678);
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 33af209..58ee8b5 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -275,7 +275,7 @@ qtests_riscv32 = \
+ qtests_xtensa = \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+-  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-clock-test', 'esp32s3-uart-wire-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-clock-test', 'esp32s3-uart-wire-test', 'esp32s3-ledc-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
+ 
+ qtests_riscv64 = \
+-- 
+2.43.0
+
