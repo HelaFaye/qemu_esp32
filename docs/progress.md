@@ -1,6 +1,31 @@
 # QEMU project progress
 
-_Last updated: 2026-12-08 (America/Los_Angeles)_
+_Last updated: 2026-12-09 (America/Los_Angeles)_
+
+## 2026-12-09 — From circuitRF: propagation models, an SDR channel, trace analysis
+
+[potatobeanradio/circuitRF](https://github.com/potatobeanradio/circuitRF) (MIT, read at
+521fa9ce; its 1.10.4 Linux release run for the trace analysis) supplied three things:
+
+- **radio/propagation.py** (41a2805): free space, log-distance, ITU-R P.1238-13 indoor (with
+  Table 5's floor loss) and two-ray models, which refuse outside their sources' ranges, and
+  per-packet Rician/Rayleigh fading, selectable in the air hub's environment (`path_loss`,
+  `fading`); the default is unchanged. Matches circuitRF's independent reference values to
+  1e-9 dB. The P.1238 coefficients are circuitRF's transcription, **not checked against the
+  ITU text here**.
+- **Patch 0040** (ec1908c): the SDR model's tones and AM bursts take a channel: Rayleigh or
+  Rician fading with a Doppler spread (16 sinusoids, seeded, following virtual time) and up
+  to four echoes, each turned by its delay at the RF frequency. `esp32s3-sdr-test`: echo
+  cancellation/doubling, fading statistics. Next: gbagate's decoder under them (SDR-1a).
+- **kicad/rfcheck.py** (c41deca): a board through circuitRF's `impedance` and `review`,
+  mapped back to KiCad nets. Optional; refuses boards without a stackup (gbagate's
+  GB-BRK-LINK-B has none). Checked live with circuitRF 1.10.4 on its sample board.
+
+Also looked at, not taken: [arwidcool/BetterSPICE](https://github.com/arwidcool/BetterSPICE)
+(e686b4e): AGPL-3.0 with the Commons Clause and extra notice terms, so none of its code can
+go into QEMU's GPL-2.0 patches or these MIT tools; its MCU part runs its own language, not
+compiled firmware, and it has no co-simulation interface for an outside emulator. Usable
+as an external tool only (its licence leaves circuits and results to the user).
 
 ## 2026-12-08 — UART TX (0035), RMT TX (0036), LEDC (0037), SPI (0038) and I2C (0039) on their pins; GPIO validation firmware
 
