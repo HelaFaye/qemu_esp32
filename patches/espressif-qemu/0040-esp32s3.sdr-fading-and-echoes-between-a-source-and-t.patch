@@ -1,0 +1,301 @@
+From 669f1c573b30aa4640e0a393b2a59bd867172405 Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
+Date: Wed, 9 Dec 2026 06:33:01 +0000
+Subject: [PATCH 40/40] esp32s3.sdr: fading and echoes between a source and the
+ receiver
+
+A scene's tones and AM bursts were heard as sent. Each can now take a
+channel, as circuitRF (potatobeanradio/circuitRF, MIT) models one:
+
+- fade=rayleigh|rician[,k=dB][,fd=Hz]: flat fading with mean power 1, a
+  sum of 16 sinusoids whose angles and phases come from the seed and the
+  source's place, Doppler-spread to fd and following virtual time across
+  captures (fd=0: one fixed draw); Rician adds a direct path K dB above.
+- echo=ns:dB[:deg][/...]: up to 4 delayed copies, each the envelope delayed,
+  its gain, and its carrier turned by the delay at the RF frequency plus
+  deg (a reflection's own phase), so echoes add or cancel as they would.
+
+The fading multiplies the direct path and its echoes together: a flat
+channel over a static delay profile. Noise sources take neither.
+
+esp32s3-sdr-test: echo (half an RF period cancels the tone, plus 180
+degrees doubles it, -6 dB halves it) and fading (Rician K=40 keeps the
+level; a fixed Rayleigh draw repeats and changes with the seed; with
+fd=200 Hz it moves, mean power 1 within 35 % over 200 captures).
+---
+ hw/misc/esp32s3_sdr.c          | 118 +++++++++++++++++++++++++++++++--
+ tests/qtest/esp32s3-sdr-test.c |  65 ++++++++++++++++++
+ 2 files changed, 178 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/esp32s3_sdr.c b/hw/misc/esp32s3_sdr.c
+index 47c7634..5f45245 100644
+--- a/hw/misc/esp32s3_sdr.c
++++ b/hw/misc/esp32s3_sdr.c
+@@ -51,6 +51,19 @@
+  *                                        the bits (MSB first), tail bits of carrier, the
+  *                                        low level at 1 - depth; one every period
+  *                                        seconds from start (virtual time)
++ * Tones and AM bursts also take the channel between them and the receiver:
++ *   fade=rayleigh|rician[,k=dB][,fd=Hz]  flat fading, mean power 1: a sum of 16 sinusoids
++ *                                        (random angles and phases from `seed` and the
++ *                                        source's place) Doppler-spread to fd, following
++ *                                        virtual time across captures (fd=0: a fixed draw);
++ *                                        Rician adds a direct path K dB above it
++ *   echo=ns:dB[:deg][/ns:dB[:deg]...]   up to 4 delayed copies: each the source's envelope
++ *                                        delayed, its gain, and its carrier turned by the
++ *                                        delay at the RF frequency plus deg
++ * The fading multiplies the direct path and its echoes together (a flat channel with a
++ * static delay profile). The channel models follow circuitRF's (potatobeanradio/circuitRF,
++ * MIT: RfCore/Propagation, Fading.cs and its tapped delay lines).
++ *
+  * A source more than half the sample rate (or 22 MHz, the receiver's filter) from the
+  * LO is not heard. Sums past the ADC's range clip. Noise is deterministic, from `seed`
+  * and the number of captures before.
+@@ -64,6 +77,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <complex.h>
+ #include <math.h>
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+@@ -100,10 +114,20 @@
+ ESP32S3SdrState *esp32s3_sdr;
+ 
+ typedef enum { SRC_TONE, SRC_NOISE, SRC_AM } SrcKind;
++typedef enum { FADE_NONE, FADE_RAYLEIGH, FADE_RICIAN } FadeKind;
++
++#define FADE_TERMS  16
++#define MAX_ECHOES  4
+ 
+ struct ESP32S3SdrSource {
+     SrcKind kind;
+     double f_hz, a, phase;
++    /* the channel: fading, and echoes (delay s, linear gain, extra phase rad) */
++    FadeKind fade;
++    double k_db, fd;
++    double fade_w[FADE_TERMS], fade_ph[FADE_TERMS];  /* 2 pi fd cos(alpha), phase */
++    unsigned nechoes;
++    double echo_tau[MAX_ECHOES], echo_g[MAX_ECHOES], echo_ph[MAX_ECHOES];
+     /* am */
+     double depth, rate, period, start, rise;
+     unsigned lead, tail;
+@@ -184,6 +208,34 @@ static bool parse_scene(const char *scene, ESP32S3SdrSource **out, unsigned *nou
+                 }
+                 continue;
+             }
++            if (!strcmp(k, "fade") && s->kind != SRC_NOISE) {
++                if (!strcmp(v, "rayleigh")) {
++                    s->fade = FADE_RAYLEIGH;
++                } else if (!strcmp(v, "rician")) {
++                    s->fade = FADE_RICIAN;
++                } else if (strcmp(v, "none")) {
++                    error_setg(errp, "esp32s3.sdr: fade is none, rayleigh or rician");
++                    goto fail;
++                }
++                continue;
++            }
++            if (!strcmp(k, "echo") && s->kind != SRC_NOISE) {
++                g_auto(GStrv) ech = g_strsplit(v, "/", -1);
++                for (char **e = ech; *e; e++) {
++                    double tau, db, deg = 0;
++                    int got = sscanf(*e, "%lf:%lf:%lf", &tau, &db, &deg);
++                    if (got < 2 || tau < 0 || s->nechoes == MAX_ECHOES) {
++                        error_setg(errp, "esp32s3.sdr: echo is ns:dB[:deg], up to %d of them "
++                                   "separated by '/'", MAX_ECHOES);
++                        goto fail;
++                    }
++                    s->echo_tau[s->nechoes] = tau * 1e-9;
++                    s->echo_g[s->nechoes] = pow(10, db / 20);
++                    s->echo_ph[s->nechoes] = deg * M_PI / 180;
++                    s->nechoes++;
++                }
++                continue;
++            }
+             if (!strcmp(k, "polarity") && s->kind == SRC_AM) {
+                 if (strcmp(v, "ieee") && strcmp(v, "thomas")) {
+                     error_setg(errp, "esp32s3.sdr: polarity is ieee or thomas");
+@@ -204,6 +256,14 @@ static bool parse_scene(const char *scene, ESP32S3SdrSource **out, unsigned *nou
+                 have_a = true;
+             } else if (!strcmp(k, "phase")) {
+                 s->phase = d * M_PI / 180;
++            } else if (s->kind != SRC_NOISE && !strcmp(k, "k")) {
++                s->k_db = d;
++            } else if (s->kind != SRC_NOISE && !strcmp(k, "fd")) {
++                if (d < 0) {
++                    error_setg(errp, "esp32s3.sdr: fd must not be negative");
++                    goto fail;
++                }
++                s->fd = d;
+             } else if (s->kind == SRC_AM && !strcmp(k, "depth")) {
+                 s->depth = d;
+             } else if (s->kind == SRC_AM && !strcmp(k, "rate")) {
+@@ -301,6 +361,36 @@ static int clip10(double v)
+     return r > 511 ? 511 : r < -512 ? -512 : (int)r;
+ }
+ 
++/* A source's fading sinusoids: their Doppler (fd cos alpha) and phases, from the seed and
++ * the source's place in the scene, the same in every capture */
++static void fade_init(ESP32S3SdrSource *src, uint32_t seed, unsigned index)
++{
++    uint64_t x = ((uint64_t)seed << 32) ^ (0xfadeull << 16) ^ index;
++    for (unsigned n = 0; n < FADE_TERMS; n++) {
++        double alpha = 2 * M_PI * ((splitmix(&x) >> 11) * 0x1.0p-53);
++        src->fade_w[n] = 2 * M_PI * src->fd * cos(alpha);
++        src->fade_ph[n] = 2 * M_PI * ((splitmix(&x) >> 11) * 0x1.0p-53);
++    }
++}
++
++/* The channel's complex gain at t (mean power 1) */
++static double complex fade_gain(const ESP32S3SdrSource *src, double t)
++{
++    if (src->fade == FADE_NONE) {
++        return 1;
++    }
++    double complex diffuse = 0;
++    for (unsigned n = 0; n < FADE_TERMS; n++) {
++        diffuse += cexp(I * (src->fade_w[n] * t + src->fade_ph[n]));
++    }
++    diffuse /= sqrt(FADE_TERMS);
++    if (src->fade == FADE_RAYLEIGH) {
++        return diffuse;
++    }
++    const double k = pow(10, src->k_db / 10);
++    return sqrt(k / (k + 1)) + sqrt(1 / (k + 1)) * diffuse;
++}
++
+ static void capture(ESP32S3SdrState *s, uint32_t count, double fs, int64_t t0_ns)
+ {
+     uint32_t bank = s->owner & 0xf;
+@@ -329,6 +419,11 @@ static void capture(ESP32S3SdrState *s, uint32_t count, double fs, int64_t t0_ns
+     /* The gain index in each word: the forced one (AGC_FORCE_REG: EN 23, index 31:24) */
+     const uint32_t force = s->agc[AGC_FORCE / 4];
+     const uint32_t gain = force & BIT(23) ? (force >> 24) << 20 : 0;
++    for (unsigned j = 0; j < s->nsources; j++) {
++        if (s->sources[j].fade != FADE_NONE) {
++            fade_init(&s->sources[j], s->seed, j);
++        }
++    }
+     uint32_t *buf = g_new(uint32_t, count);
+     for (uint32_t k = 0; k < count; k++) {
+         double t = t0 + k / fs, re = 0, im = 0;
+@@ -343,16 +438,29 @@ static void capture(ESP32S3SdrState *s, uint32_t count, double fs, int64_t t0_ns
+             if (fabs(df) > band) {
+                 continue;
+             }
+-            double amp = src->a * (src->kind == SRC_AM ? am_envelope(src, t) : 1.0);
+-            if (amp == 0) {
++            /* The direct path and its echoes: each the envelope delayed by tau, its carrier
++             * turned by the delay at the RF frequency (e^{j 2 pi f (t - tau)} mixed down) */
++            double complex sum = 0;
++            for (unsigned e = 0; e <= src->nechoes; e++) {
++                const double tau = e ? src->echo_tau[e - 1] : 0;
++                double env = src->kind == SRC_AM ? am_envelope(src, t - tau) : 1.0;
++                if (env == 0) {
++                    continue;
++                }
++                double g = e ? src->echo_g[e - 1] : 1.0;
++                double turn = e ? -2 * M_PI * fmod(src->f_hz * tau, 1.0) + src->echo_ph[e - 1] : 0;
++                sum += g * env * cexp(I * turn);
++            }
++            if (sum == 0) {
+                 continue;
+             }
+             /* The phase, from the time since the epoch, reduced first: t * df alone
+              * loses precision over seconds of virtual time */
+             double cycles = fmod(t * fmod(df, 1e9), 1.0);
+-            double ph = 2 * M_PI * cycles + src->phase;
+-            re += amp * cos(ph);
+-            im += amp * sin(ph);
++            double complex v = src->a * sum * fade_gain(src, t) *
++                               cexp(I * (2 * M_PI * cycles + src->phase));
++            re += creal(v);
++            im += cimag(v);
+         }
+         /* The word holds the conjugate: RF above the LO at negative frequency, as on
+          * the chip (esp-sdr's hosts conjugate; its protocol calls the pair (I, -Q)) */
+diff --git a/tests/qtest/esp32s3-sdr-test.c b/tests/qtest/esp32s3-sdr-test.c
+index 053e51a..a55162f 100644
+--- a/tests/qtest/esp32s3-sdr-test.c
++++ b/tests/qtest/esp32s3-sdr-test.c
+@@ -241,6 +241,69 @@ static void test_am_burst(void)
+     qtest_quit(qts);
+ }
+ 
++/* One capture of n samples at 16 MS/s of a tone 250 kHz above the LO: its amplitude */
++static double tone_now(QTestState *qts, uint32_t n)
++{
++    capture(qts, n, CTRL_RATE_16M, 4);
++    qtest_clock_step(qts, (int64_t)(n / 16e6 * 1e9) + 1);
++    finish(qts);
++    return tone_at(qts, n, 16e6, 250e3);
++}
++
++/* Echoes: a copy delayed by half an RF period cancels the tone; turned 180 degrees more,
++ * doubles it; a weaker one partly */
++static void test_echo(void)
++{
++    QTestState *qts = qtest_init("-machine esp32s3");
++    qtest_writel(qts, HOP_REG, 37u << 20);
++    char scene[160];
++    const double half_ns = 0.5 / 2437.25e6 * 1e9;
++    snprintf(scene, sizeof(scene), "tone,f=2437.25,a=200,echo=%.9f:0", half_ns);
++    set_scene(qts, scene);
++    g_assert_cmpfloat(tone_now(qts, 1600), <, 2);
++    snprintf(scene, sizeof(scene), "tone,f=2437.25,a=200,echo=%.9f:0:180", half_ns);
++    set_scene(qts, scene);
++    g_assert_cmpfloat(fabs(tone_now(qts, 1600) - 400), <, 3);
++    snprintf(scene, sizeof(scene), "tone,f=2437.25,a=200,echo=%.9f:-6.0206", half_ns);
++    set_scene(qts, scene);
++    g_assert_cmpfloat(fabs(tone_now(qts, 1600) - 100), <, 2);           /* 1 - 1/2 */
++    qtest_quit(qts);
++}
++
++/* Fading: Rician with a strong direct path keeps the level; a fixed Rayleigh draw is the
++ * same in every capture and changes with the seed; with a Doppler spread it moves in
++ * time, about mean power 1 */
++static void test_fading(void)
++{
++    QTestState *qts = qtest_init("-machine esp32s3");
++    qtest_writel(qts, HOP_REG, 37u << 20);
++    set_scene(qts, "tone,f=2437.25,a=200,fade=rician,k=40");
++    g_assert_cmpfloat(fabs(tone_now(qts, 1600) - 200), <, 5);
++
++    set_scene(qts, "tone,f=2437.25,a=200,fade=rayleigh");
++    double a1 = tone_now(qts, 1600);
++    qtest_clock_step(qts, 10 * 1000 * 1000);
++    double a2 = tone_now(qts, 1600);
++    g_assert_cmpfloat(fabs(a1 - a2), <, 0.5);
++    QDict *r = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': "
++                         "{'path': '/machine/soc/sdr', 'property': 'seed', 'value': 7}}");
++    qobject_unref(r);
++    g_assert_cmpfloat(fabs(tone_now(qts, 1600) - a1), >, 1);
++
++    set_scene(qts, "tone,f=2437.25,a=200,fade=rayleigh,fd=200");
++    double sum = 0, lo = 1e9, hi = 0;
++    for (int k = 0; k < 200; k++) {
++        double a = tone_now(qts, 800);
++        sum += a * a;
++        lo = MIN(lo, a);
++        hi = MAX(hi, a);
++        qtest_clock_step(qts, 1000 * 1000);                  /* 1 ms: 40 cycles of fd over all */
++    }
++    g_assert_cmpfloat(fabs(sum / 200 / (200.0 * 200) - 1), <, 0.35);
++    g_assert_cmpfloat(hi / MAX(lo, 1), >, 3);
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -249,5 +312,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/esp32s3/sdr/noise-and-gain", test_noise_and_gain);
+     qtest_add_func("/esp32s3/sdr/bank-and-lanes", test_bank_and_lanes);
+     qtest_add_func("/esp32s3/sdr/am-burst", test_am_burst);
++    qtest_add_func("/esp32s3/sdr/echo", test_echo);
++    qtest_add_func("/esp32s3/sdr/fading", test_fading);
+     return g_test_run();
+ }
+-- 
+2.43.0
+
