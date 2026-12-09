@@ -4,15 +4,18 @@
   la.py sr CAPTURE.vcd OUT.sr [--rate 24e6] [--map GPIO5=D1,...]
       a sigrok session PulseView opens (File > Open), sampled like a real analyzer
   la.py compare REAL.sr EMULATED.vcd --map D0=GPIO1,D1=GPIO2,... --sync D0
-      [--tol 100e-9] [--ppm 50]
-      edge by edge, channel by channel: each edge's time from the latest sync pulse
-      (rising edge of the sync channel) must agree within tol + ppm of that time; the
-      same number of edges on each. Exit 1 on a difference.
-  la.py fit REAL.sr EMULATED.vcd --map ... --sync D0
-      what to correct: per channel and per sync segment, emulated time = slope x real
-      time + offset (least squares over paired edges). A slope off 1 is a rate the
-      emulation gets wrong (a clock, or -icount's ns per instruction for CPU-timed
-      edges: the suggested shift is printed); an offset is a fixed latency to model.
+      [--tol 100e-9] [--ppm 50] [--segments N] [--tail S]
+      Sync pulses are the sync channel's 4-50 us high pulses (a start-up glitch isn't
+      one); pulses less than 0.1 s apart make a pass, and the last whole pass of each
+      capture is used (N pulses: the emulated capture's; the last, as the first after a
+      reset also does its drivers' one-time set-up). Then channel by channel and
+      segment by segment (from each segment's sync pulse): the same number of edges,
+      each within tol + ppm of its time. Exit 1 on a difference.
+  la.py fit REAL.sr EMULATED.vcd --map ... --sync D0 [--icount N] [--cpu-segments 1,2]
+      what to correct: per channel and per segment, emulated time = slope x real time +
+      offset (least squares over paired edges). A slope off 1 is a rate the emulation
+      gets wrong (a clock, or -icount's ns per instruction for the CPU-timed segments:
+      the shift that fits them is printed); an offset is a fixed latency to model.
   la.py edges CAPTURE
       each channel's edge count, first and last edge, shortest pulse
 
@@ -62,54 +65,125 @@ def cmd_edges(a):
             "%.1f ns" % (min(widths) * 1e9) if widths else "-"))
 
 
-def rel_to_sync(edges, syncs):
-    """(index of the latest sync pulse, time since it) per edge; edges before the first
-    sync pulse are dropped."""
+SYNC_MIN, SYNC_MAX = 4e-6, 50e-6       # s: a sync pulse's high time
+PASS_GAP = 0.1                          # s: sync pulses further apart start another pass
+
+
+def sync_pulses(cap, name, wmin=SYNC_MIN, wmax=SYNC_MAX):
+    """Rising edges of the sync channel's pulses whose high time is within [wmin, wmax]
+    (a start-up glitch or a channel held high isn't a sync pulse)."""
+    ch = cap.changes[name]
     out = []
-    for t in edges:
-        j = bisect.bisect_right(syncs, t) - 1
-        if j >= 0:
-            out.append((j, t - syncs[j]))
+    for (t, lv), (t1, _) in zip(ch[1:], ch[2:] + [(float("inf"), 0)]):
+        if lv == 1 and wmin <= t1 - t <= wmax:
+            out.append(t)
     return out
+
+
+def pass_groups(rises, gap=PASS_GAP):
+    groups = []
+    for t in rises:
+        if groups and t - groups[-1][-1] < gap:
+            groups[-1].append(t)
+        else:
+            groups.append([t])
+    return groups
+
+
+def choose_pass(groups, n):
+    """The last pass with n sync pulses (a whole one), else None. The last, not the first:
+    the first pass after a reset also does its drivers' one-time set-up."""
+    for g in reversed(groups):
+        if len(g) == n:
+            return g
+    return None
+
+
+def segments(cap, chan, syncs, seg_len):
+    """A channel's edges per segment, each from that segment's sync pulse: segment k runs
+    from sync k to sync k + 1 (the last one for seg_len)."""
+    edges = cap.edges(chan)
+    out = []
+    for k, t0 in enumerate(syncs):
+        t1 = syncs[k + 1] if k + 1 < len(syncs) else t0 + seg_len
+        out.append([t - t0 for t in edges if t0 <= t < t1])
+    return out
+
+
+def align(a, real, emu):
+    """Both captures' sync pulses for one whole pass each, or an error string."""
+    m = parse_map(a.map)
+    wmin, wmax = (float(v) for v in a.sync_width.split(":"))
+    se_all = pass_groups(sync_pulses(emu, m.get(a.sync, a.sync), wmin, wmax))
+    if not se_all:
+        return None, None, "no sync pulses in the emulated capture"
+    n = a.segments or max(len(g) for g in se_all)
+    se = choose_pass(se_all, n)
+    sr_all = pass_groups(sync_pulses(real, a.sync, wmin, wmax))
+    sr = choose_pass(sr_all, n)
+    print("sync %s: passes of %s pulses (real), %s (emulated); using the last whole pass (%d)"
+          % (a.sync, [len(g) for g in sr_all], [len(g) for g in se_all], n))
+    if sr is None or se is None:
+        return None, None, "no whole pass of %d sync pulses in %s" % (
+            n, "the real capture" if sr is None else "the emulated capture")
+    return sr, se, None
+
+
+def last_len(sr, se, a):
+    """How long the last segment runs: as long as the longest of the others, or --tail"""
+    gaps = [b - x for x, b in zip(sr, sr[1:])] + [b - x for x, b in zip(se, se[1:])]
+    return a.tail or (max(gaps) if gaps else 0.03)
 
 
 def cmd_compare(a):
     real, emu = read(a.real), read(a.emulated)
+    exact = emu
+    if a.rate:
+        emu = emu.resample(a.rate)          # as the real analyzer would have recorded it
+    sr, se, err = align(a, real, emu)
+    if err:
+        print("  FAIL: " + err)
+        print("DIFFERENT")
+        return 1
     m = parse_map(a.map)
-    sync_r = a.sync
-    sync_e = m.get(sync_r, sync_r)
-
-    def rises(cap, name):
-        ch = cap.changes[name]
-        return [t for t, lv in ch[1:] if lv == 1]
-
-    sr, se = rises(real, sync_r), rises(emu, sync_e)
-    print("sync %s/%s: %d and %d pulses" % (sync_r, sync_e, len(sr), len(se)))
-    ok = len(sr) == len(se) and len(sr) > 0
-    if not ok:
-        print("  FAIL: the sync pulses differ; the captures can't be aligned")
-    nsync = min(len(sr), len(se))
+    tail = last_len(sr, se, a)
+    ok = True
     for rn, en in m.items():
-        if rn == sync_r:
+        if rn == a.sync:
             continue
-        er = [x for x in rel_to_sync(real.edges(rn), sr) if x[0] < nsync]
-        ee = [x for x in rel_to_sync(emu.edges(en), se) if x[0] < nsync]
-        worst, bad, first_bad = 0.0, 0, None
-        for (jr, tr), (je, te) in zip(er, ee):
-            limit = a.tol + a.ppm * 1e-6 * max(tr, te)
-            d = te - tr if jr == je else float("inf")
-            worst = max(worst, abs(d))
-            if abs(d) > limit:
-                bad += 1
-                first_bad = first_bad or (jr, tr, je, te)
-        same = len(er) == len(ee)
-        good = same and bad == 0
-        ok &= good
-        print("  %s %s/%s: %d and %d edges, worst %s%s" % (
-            "ok  " if good else "FAIL", rn, en, len(er), len(ee),
-            "%.1f ns" % (worst * 1e9) if worst != float("inf") else "a segment off",
-            "" if not first_bad else "; first off: segment %d at %.3f us, emulated %d at %.3f us"
-            % (first_bad[0], first_bad[1] * 1e6, first_bad[2], first_bad[3] * 1e6)))
+        rs, es = segments(real, rn, sr, tail), segments(emu, en, se, tail)
+        xs = segments(exact, en, se, tail)
+        cells = []
+        row_ok = True
+        for k, (xr, xe) in enumerate(zip(rs, es)):
+            if not xr and not xe and not xs[k]:
+                cells.append("-")
+                continue
+            widths = [b - x for x, b in zip(xs[k], xs[k][1:])]
+            if a.rate and widths and min(widths) < 2 / a.rate:
+                # Pulses under two samples: what the analyzer shows of them is its
+                # sampling phase, not the signal; nothing to compare at this rate
+                cells.append("unresolved (%d edges, pulses from %.0f ns)" % (len(xs[k]), min(widths) * 1e9))
+                continue
+            if len(xr) != len(xe):
+                row_ok = False
+                cells.append("%d/%d edges" % (len(xr), len(xe)))
+                continue
+            worst = 0.0
+            bad = False
+            for tr, te in zip(xr, xe):
+                d = te - tr
+                worst = max(worst, abs(d))
+                bad |= abs(d) > a.tol + a.ppm * 1e-6 * max(tr, te)
+            row_ok &= not bad
+            cells.append(("%.0f ns" if worst < 1e-5 else "%.2f us") % (
+                worst * 1e9 if worst < 1e-5 else worst * 1e6) + (" !" if bad else ""))
+        ok &= row_ok
+        print("  %-4s %s/%s: %s" % ("ok" if row_ok else "FAIL", rn, en,
+                                    " | ".join("%d: %s" % (k, c) for k, c in enumerate(cells))))
+    print("Per segment (from its sync pulse): the worst edge's difference, '!' beyond "
+          "tol + ppm, or real/emulated edge counts where they differ; 'unresolved' where the "
+          "emulated pulses are under two samples of --rate (only a faster analyzer can check them).")
     print("match" if ok else "DIFFERENT")
     return 0 if ok else 1
 
@@ -117,18 +191,21 @@ def cmd_compare(a):
 def cmd_fit(a):
     import math
     real, emu = read(a.real), read(a.emulated)
+    if a.rate:
+        emu = emu.resample(a.rate)          # as the real analyzer would have recorded it
+    sr, se, err = align(a, real, emu)
+    if err:
+        print("  " + err)
+        return 1
     m = parse_map(a.map)
-    sr = [t for t, lv in real.changes[a.sync][1:] if lv == 1]
-    se = [t for t, lv in emu.changes[m.get(a.sync, a.sync)][1:] if lv == 1]
-    pairs_all = []
+    tail = last_len(sr, se, a)
+    cpu = {int(k) for k in (a.cpu_segments or "").split(",") if k != ""}
+    cpu_slopes = []
     for rn, en in m.items():
         if rn == a.sync:
             continue
-        er, ee = rel_to_sync(real.edges(rn), sr), rel_to_sync(emu.edges(en), se)
-        segs = sorted({j for j, _ in er})
-        for j in segs:
-            xr = [t for k, t in er if k == j]
-            xe = [t for k, t in ee if k == j]
+        for k, (xr, xe) in enumerate(zip(segments(real, rn, sr, tail),
+                                         segments(emu, en, se, tail))):
             n = min(len(xr), len(xe))
             if n < 2:
                 continue
@@ -137,16 +214,25 @@ def cmd_fit(a):
             sxx = sum((x - mx) ** 2 for x in xr)
             slope = sum((x - mx) * (y - my) for x, y in zip(xr, xe)) / sxx if sxx else 1.0
             off = my - slope * mx
-            pairs_all.append(slope)
-            print("  %s/%s segment %d: %d edges, emulated = %.6f x real %+.1f ns%s" % (
-                rn, en, j, n, slope, off * 1e9,
-                "" if abs(slope - 1) < 1e-4 else "  (%.0f ppm)" % ((slope - 1) * 1e6)))
-    if pairs_all and a.icount is not None:
-        mean = sum(pairs_all) / len(pairs_all)
+            # The slope's uncertainty from the sampling alone: each edge is known to one
+            # sample (uniform error, rms q / sqrt(12)); over a short span that is large
+            q = 1.0 / (a.rate or 24e6)
+            err = (q / math.sqrt(12)) * math.sqrt(2) / math.sqrt(sxx) if sxx else float("inf")
+            if k in cpu:
+                cpu_slopes.append(slope)
+            ppm = (slope - 1) * 1e6
+            print("  %s/%s segment %d: %d edges%s, emulated = %.6f x real %+.1f ns  "
+                  "(%+.0f +- %.0f ppm%s)%s" % (
+                      rn, en, k, n, "" if len(xr) == len(xe) else " (counts differ: paired in order)",
+                      slope, off * 1e9, ppm, err * 1e6,
+                      ", significant" if abs(ppm) > 3 * err * 1e6 else "",
+                      "  [CPU-timed]" if k in cpu else ""))
+    if cpu_slopes and a.icount is not None:
+        mean = sum(cpu_slopes) / len(cpu_slopes)
         # -icount shift=N: 2^N ns per instruction; emulated time scales with it
         ns = 2 ** a.icount / mean
-        print("for CPU-timed edges: %.3f ns per instruction fits; -icount shift=%d gives %d"
-              % (ns, round(math.log2(ns)), 2 ** round(math.log2(ns))))
+        print("CPU-timed segments %s: %.3f ns per instruction fits; -icount shift=%d gives %d"
+              % (sorted(cpu), ns, round(math.log2(ns)), 2 ** round(math.log2(ns))))
     return 0
 
 
@@ -168,16 +254,33 @@ def main():
     c.add_argument("real")
     c.add_argument("emulated")
     c.add_argument("--map", required=True, help="REAL=EMULATED,...")
+    c.add_argument("--sync-width", default="%g:%g" % (SYNC_MIN, SYNC_MAX),
+                   help="MIN:MAX seconds a sync pulse is high (default 4e-6:5e-5)")
+    c.add_argument("--segments", type=int, help="sync pulses a pass (default: the emulated capture's)")
+    c.add_argument("--tail", type=float, help="seconds the last segment runs (default: the longest other)")
     c.add_argument("--sync", required=True, help="the real capture's sync channel")
     c.add_argument("--tol", type=float, default=100e-9, help="seconds (default 100 ns)")
     c.add_argument("--ppm", type=float, default=50.0, help="clock error allowed (default 50)")
+    c.add_argument("--rate", type=float, default=24e6,
+                   help="the real analyzer's sample rate: the emulated capture is sampled "
+                        "at it first (0: not); default 24e6")
     c.set_defaults(fn=cmd_compare)
     f = sub.add_parser("fit")
     f.add_argument("real")
     f.add_argument("emulated")
     f.add_argument("--map", required=True)
+    f.add_argument("--sync-width", default="%g:%g" % (SYNC_MIN, SYNC_MAX),
+                   help="MIN:MAX seconds a sync pulse is high (default 4e-6:5e-5)")
+    f.add_argument("--segments", type=int, help="sync pulses a pass (default: the emulated capture's)")
+    f.add_argument("--tail", type=float, help="seconds the last segment runs (default: the longest other)")
     f.add_argument("--sync", required=True)
     f.add_argument("--icount", type=int, help="the shift the emulated capture ran with")
+    f.add_argument("--rate", type=float, default=24e6,
+                   help="the real analyzer's sample rate (default 24e6): the emulated capture "
+                        "is sampled at it, and it sets the slopes' uncertainty")
+    f.add_argument("--cpu-segments", default="1,2",
+                   help="segments timed by the CPU, for the -icount fit (default 1,2: "
+                        "gpio-validate's burst and interrupt)")
     f.set_defaults(fn=cmd_fit)
     a = p.parse_args()
     sys.exit(a.fn(a) or 0)

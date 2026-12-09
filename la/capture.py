@@ -14,6 +14,7 @@ sigrok session format (version 2): a zip holding
 """
 import configparser
 import io
+import math
 import re
 import zipfile
 
@@ -39,6 +40,23 @@ class Capture:
             ch += [(t - t0, l) for t, l in self.changes[n][1:] if t0 < t <= t1]
             changes[n] = ch
         return Capture(self.names, changes, max(0.0, min(t1, self.duration) - t0))
+
+    def resample(self, rate):
+        """As a logic analyzer sampling at `rate` would record it: each change moves to the
+        next sample, and pulses between two samples vanish."""
+        import math
+        changes = {}
+        for n in self.names:
+            ch = self.changes[n]
+            out = [(0.0, ch[0][1])]
+            for t, l in ch[1:]:
+                ts = math.ceil(t * rate - 1e-9) / rate
+                if out[-1][0] == ts and len(out) > 1:
+                    out.pop()                       # a later change in the same sample wins
+                if out[-1][1] != l:
+                    out.append((ts, l))
+            changes[n] = out
+        return Capture(self.names, changes, self.duration)
 
     def level_at(self, name, t):
         lv = self.changes[name][0][1]
@@ -146,11 +164,13 @@ def write_sr(capture, path, rate=24e6, names=None, rename=None):
     unit = 1 if len(names) <= 8 else 2 if len(names) <= 16 else 8
     total = int(round(capture.duration * rate)) + 1
     # Every change, as a sample index, then runs of constant samples between them
+    # A change shows from the next sample on, as an analyzer records it; changes within
+    # one sample keep their order (the last level wins), whatever their levels
     events = []
     for bit, n in enumerate(names):
         for t, lv in capture.changes[n]:
-            events.append((int(round(t * rate)), bit, lv))
-    events.sort()
+            events.append((math.ceil(t * rate - 1e-6), bit, lv))
+    events.sort(key=lambda e: e[0])         # stable: each channel's changes stay in order
     z = zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED)
     z.writestr("version", "2")
     meta = ["[global]", "sigrok version=0.5.2", "", "[device 1]", "capturefile=logic-1",

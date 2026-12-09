@@ -84,18 +84,32 @@ The console prints the pin map first (`D0 = GPIO1: ...`).
 ## Comparing, and what to correct
 
 ```sh
-la/la.py compare real.sr run/emulated.sr --map D0=D0,D1=D1,D2=D2,D3=D3,D4=D4,D5=D5,D6=D6,D7=D7,D8=D8,D9=D9 --sync D0
-la/la.py fit     real.sr run/emulated.sr --map D0=D0,D1=D1,...,D9=D9 --sync D0 --icount 2
+M=D0=GPIO1,D1=GPIO2,D2=GPIO3,D3=GPIO4,D4=GPIO5,D5=GPIO6,D6=GPIO7,D7=GPIO8,D8=GPIO9,D9=GPIO10
+la/la.py compare real.sr run/emulated.vcd --map $M --sync D0
+la/la.py fit     real.sr run/emulated.vcd --map $M --sync D0 --icount 2
 ```
 
-Edges are compared within each segment, from its sync pulse. `fit` gives, per channel and
-segment, emulated = slope x real + offset:
+Use the emulator's exact `emulated.vcd` (`emulated.sr` is for looking at in PulseView):
+both commands sample it at the real analyzer's rate first (`--rate`, default 24e6), as your
+analyzer would have. They find the sync pulses (D0 high 4-50 us: the start-up's 3 us pulse
+isn't one), group them into passes and use the last whole pass of each capture (the first
+after a reset also does its drivers' set-up), and compare each segment from its own sync
+pulse, so one segment's difference doesn't shift the rest.
 
-- **Peripheral-timed segments** (LEDC, RMT, UART, SPI, I2C): slope 1, offset under a
-  sample. Anything else is a model bug.
+`compare` gives, per channel and segment, the worst edge's difference, or the edge counts
+where they differ; `unresolved` where the emulated pulses are under two samples (the CPU
+burst at 24 MHz: only a faster analyzer can check it). `fit` gives emulated = slope x real
++ offset with the slope's uncertainty from the sampling:
+
+- **Peripheral-timed segments** (LEDC, RMT, UART, SPI, I2C): slope 1 within the crystal's
+  tolerance (tens of ppm) and offset under a sample. Anything else is a model bug. (On
+  SPI and I2C, whose edges fall on exact multiples of the sample period, the sampling
+  error isn't random, so their stated uncertainty is low: trust LEDC's and UART's longer
+  segments for the crystal.)
 - **Delays**: slope 1.
-- **CPU-timed segments** (burst, interrupt latency): `--icount` prints the shift that
-  fits.
+- **CPU-timed segments** (1, the burst; 2, the interrupt): the `-icount` shift that fits.
+- **Without external pull-ups**, rising edges on GPIO3, 9 and 10 in segments 7-8 come late
+  on the board: the internal pull-ups are slow.
 
 sigrok's decoders check the content on both captures:
 `sigrok-cli -i real.sr -P uart:tx=D7:baudrate=115200`, and likewise `spi`, `i2c`.

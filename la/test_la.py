@@ -1,5 +1,6 @@
 """Tests for la/: VCD in, sigrok sessions in and out, compare."""
 import os
+import re
 import subprocess
 import sys
 import zipfile
@@ -56,6 +57,20 @@ def test_window(tmp_path):
     assert "GPIO1           1 edges" in out.stdout
 
 
+def test_sr_changes_within_a_sample(tmp_path):
+    # A 12 ns pulse train ending low: within 41.7 ns samples the last level must win
+    text = VCD.replace("#2000\n1\"\n#2500\n0\"\n", "#2000\n1\"\n#2012\n0\"\n#2024\n1\"\n#2036\n0\"\n")
+    out = str(tmp_path / "b.sr")
+    write_sr(read_vcd(vcd(tmp_path, text)), out, rate=24e6)
+    c = read_sr(out)
+    assert c.changes["GPIO1"][-1][1] == 0
+
+
+def test_resample(tmp_path):
+    c = read_vcd(vcd(tmp_path)).resample(1e6)       # 1 us samples
+    assert c.changes["GPIO1"] == [(0.0, 0), (pytest.approx(1e-6), 1), (pytest.approx(2e-6), 0)]
+
+
 def test_sr_round_trip_and_layout(tmp_path):
     c = read_vcd(vcd(tmp_path))
     out = str(tmp_path / "c.sr")
@@ -92,7 +107,7 @@ def test_ten_channels_two_bytes(tmp_path):
 
 def run_compare(real, emu, *extra):
     return subprocess.run([sys.executable, os.path.join(HERE, "la.py"), "compare", real, emu,
-                           "--map", "D0=GPIO1,D1=GPIO5", "--sync", "D0", *extra],
+                           "--map", "D0=GPIO1,D1=GPIO5", "--sync", "D0", "--sync-width", "5e-8:1e-5", *extra],
                           capture_output=True, text=True)
 
 
@@ -150,6 +165,10 @@ def test_fit(tmp_path):
              rename={"GPIO1": "D0", "GPIO5": "D1"})
     late = vcd(tmp_path, two_segments(shift_ns=300), "late.vcd")
     r = subprocess.run([sys.executable, os.path.join(HERE, "la.py"), "fit", real, late,
-                        "--map", "D0=GPIO1,D1=GPIO5", "--sync", "D0"], capture_output=True, text=True)
-    assert r.returncode == 0
-    assert "segment 0: 2 edges, emulated = 1.000000 x real +300" in r.stdout.replace("+299", "+300").replace("+301", "+300")
+                        "--map", "D0=GPIO1,D1=GPIO5", "--sync", "D0", "--sync-width", "5e-8:1e-5"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout
+    m = re.search(r"segment 0: 2 edges, emulated = ([\d.]+) x real ([+-][\d.]+) ns", r.stdout)
+    assert m, r.stdout
+    # 300 ns late, to within a 24 MHz sample (both sides are sampled)
+    assert float(m.group(1)) == pytest.approx(1.0, abs=1e-6) and abs(float(m.group(2)) - 300) < 42
