@@ -174,8 +174,8 @@ known to one sample.
    with board pull-ups; a pin's pulls and open drain.
 2. **Channels**: D0 sync on GPIO1, D1-D9 on GPIO2-10 (the SuperMini's header pins; check
    your board's silkscreen). The same map in the emulator: `la-pins` 0x7fe.
-3. **Real capture**: flash the board, PulseView at 24 MHz, trigger on D0 rising, capture
-   the run, File > Save as `real.sr`.
+3. **Real capture**: flash the board, PulseView at 24 MHz for 2 s (a pass a second: then
+   one whole pass is always in it), File > Save as `real.sr`.
 4. **Emulated capture**: the same image in QEMU with the analyzer (and `-icount`), then
    `la.py sr ... --map GPIO1=D0,...`.
 5. **Compare**: `la.py compare real.sr emu.vcd --map D0=GPIO1,... --sync D0`; and sigrok's

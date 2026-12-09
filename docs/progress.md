@@ -60,6 +60,19 @@ SuperMini HW-747 V0.0.2 (ESP32-S3FH4R2) and uploads it (`gpio-validate-firmware`
   (`flash.bin` b1be55f8...). This session can't download Actions artifacts (their blob host
   is outside its network policy), so the image handed over was that matching local build.
 
+### Comparison tooling (rehearsed, 2026-12-09)
+
+`la/` was rehearsed with a stand-in for a board capture (the emulated recording from boot:
+the start-up pulse, two passes, 50 ppm slower, sampled at 24 MHz). Fixed: the `.sr` writer
+kept the wrong level when a pin changed more than once within a sample (the `emulated.sr`
+handed out had GPIO3 high after its burst; a corrected one was given); `compare`/`fit`
+couldn't align captures with more than one pass or a start-up pulse. They now pick sync
+pulses by width, use the last whole pass, work per segment, sample the emulated side at the
+real rate, mark sub-sample pulses `unresolved` and give slopes' uncertainty; the stand-in
+matches and its 50 ppm is found (-53 +- 2 ppm). `la/`'s tests now run in CI (Espressif QEMU
+patches). The capture instructions said "at least 30 ms": a capture must be 1.1 s or more
+(2 s advised) to hold a whole pass wherever it starts.
+
 ### Next
 
 1. Real SuperMini capture of `gpio-validate` (PulseView, 24 MHz, D0 rising), then `la/la.py compare` and `fit` against the emulated one.

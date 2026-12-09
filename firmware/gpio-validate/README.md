@@ -66,8 +66,12 @@ are high-impedance, so leave nothing on it that drives or pulls it at reset. GPI
 3.3 V and not 5 V tolerant; connect the analyzer's ground to GND, and leave 5V and 3V3
 unconnected unless the I2C pull-ups below need 3V3. The board's WS2812 (GPIO48) isn't used.
 
-**Capturing.** PulseView: your analyzer at **24 MHz**, at least 30 ms (one pass takes about
-15 ms), trigger on **D0 rising**. Run, then File > Save as `real.sr`.
+**Capturing.** PulseView: your analyzer at **24 MHz** and **2 s** (at least 1.1 s): a
+pass comes once a second, and wherever the capture starts it then holds one whole pass
+(9 sync pulses on D0). A trigger on D0 rising is optional. File > Save as `real.sr`. If
+your analyzer can't keep 24 MHz on 10 channels (one on the Cypress FX2 needs 2 bytes a
+sample for more than 8 channels, and may top out at 12 MHz there), capture at the highest
+rate it offers and give `--rate` that rate when comparing.
 
 ## Capturing the emulated board
 
