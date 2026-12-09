@@ -160,9 +160,10 @@ records pads in virtual time; PulseView opens its captures.
 
 Each becomes waveform-accurate with a qtest that checks its edges in a VCD.
 
-### Validating against the real SuperMini (PulseView, 10 channels, 24 MHz)
+### Validating against the real SuperMini (PulseView, 10 channels, 12 MHz)
 
-At 24 MHz a sample is 41.7 ns: signals up to about 4 MHz are measurable; edge times are
+At 12 MHz (a cheap FX2 analyzer's top rate on 10 channels) a sample is 83 ns: signals up
+to about 2 MHz are measurable; edge times are
 known to one sample.
 
 1. **A test firmware** ([`firmware/gpio-validate`](../firmware/gpio-validate/README.md),
@@ -174,8 +175,10 @@ known to one sample.
    with board pull-ups; a pin's pulls and open drain.
 2. **Channels**: D0 sync on GPIO1, D1-D9 on GPIO2-10 (the SuperMini's header pins; check
    your board's silkscreen). The same map in the emulator: `la-pins` 0x7fe.
-3. **Real capture**: flash the board, PulseView at 24 MHz for 2 s (a pass a second: then
-   one whole pass is always in it), File > Save as `real.sr`.
+3. **Real capture**: flash the board, PulseView at 12 MHz for 2 s (an FX2 analyzer's top
+   rate on 10 channels; a pass a second, so one whole pass is always in it), File > Save as
+   `real.sr`. At 12 MHz the CPU burst and the 4 MHz SPI clock are under two samples:
+   `compare` marks them unresolved.
 4. **Emulated capture**: the same image in QEMU with the analyzer (and `-icount`), then
    `la.py sr ... --map GPIO1=D0,...`.
 5. **Compare**: `la.py compare real.sr emu.vcd --map D0=GPIO1,... --sync D0`; and sigrok's
@@ -191,7 +194,7 @@ known to one sample.
    The real captures are kept as reference data, and CI runs compare against them, so
    a correction stays corrected.
 
-Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays within
+Acceptance: peripheral-timed edges within one sample (83 ns at 12 MHz) plus 50 ppm; delays within
 1 %; decoded content identical.
 
 ### Findings so far (emulated side)

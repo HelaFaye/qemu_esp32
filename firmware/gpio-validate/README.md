@@ -66,12 +66,16 @@ are high-impedance, so leave nothing on it that drives or pulls it at reset. GPI
 3.3 V and not 5 V tolerant; connect the analyzer's ground to GND, and leave 5V and 3V3
 unconnected unless the I2C pull-ups below need 3V3. The board's WS2812 (GPIO48) isn't used.
 
-**Capturing.** PulseView: your analyzer at **24 MHz** and **2 s** (at least 1.1 s): a
-pass comes once a second, and wherever the capture starts it then holds one whole pass
-(9 sync pulses on D0). A trigger on D0 rising is optional. File > Save as `real.sr`. If
-your analyzer can't keep 24 MHz on 10 channels (one on the Cypress FX2 needs 2 bytes a
-sample for more than 8 channels, and may top out at 12 MHz there), capture at the highest
-rate it offers and give `--rate` that rate when comparing.
+**Capturing.** PulseView: your analyzer at **12 MHz**, all 10 channels, for **2 s** (at
+least 1.1 s): a pass comes once a second, and wherever the capture starts it then holds one
+whole pass (9 sync pulses on D0). A trigger on D0 rising is optional. File > Save as
+`real.sr`. 12 MHz because a cheap analyzer on the Cypress FX2 (fx2lafw) needs 2 bytes a
+sample for more than 8 channels, and tops out at 12 MHz there. If yours keeps 24 MHz on 10
+channels, use that and `--rate 24e6` below.
+
+At 12 MHz a sample is 83 ns: edges compare to within one sample, the CPU burst (12 ns
+pulses) and the 4 MHz SPI clock (125 ns half periods) come out `unresolved`; the SPI data
+and the 1 MHz transfer still compare.
 
 ## Capturing the emulated board
 
@@ -89,20 +93,20 @@ The console prints the pin map first (`D0 = GPIO1: ...`).
 
 ```sh
 M=D0=GPIO1,D1=GPIO2,D2=GPIO3,D3=GPIO4,D4=GPIO5,D5=GPIO6,D6=GPIO7,D7=GPIO8,D8=GPIO9,D9=GPIO10
-la/la.py compare real.sr run/emulated.vcd --map $M --sync D0
-la/la.py fit     real.sr run/emulated.vcd --map $M --sync D0 --icount 2
+la/la.py compare real.sr run/emulated.vcd --map $M --sync D0 --rate 12e6
+la/la.py fit     real.sr run/emulated.vcd --map $M --sync D0 --icount 2 --rate 12e6
 ```
 
 Use the emulator's exact `emulated.vcd` (`emulated.sr` is for looking at in PulseView):
-both commands sample it at the real analyzer's rate first (`--rate`, default 24e6), as your
-analyzer would have. They find the sync pulses (D0 high 4-50 us: the start-up's 3 us pulse
+both commands sample it at the real analyzer's rate first (`--rate`: your capture's), as
+your analyzer would have. They find the sync pulses (D0 high 4-50 us: the start-up's 3 us pulse
 isn't one), group them into passes and use the last whole pass of each capture (the first
 after a reset also does its drivers' set-up), and compare each segment from its own sync
 pulse, so one segment's difference doesn't shift the rest.
 
 `compare` gives, per channel and segment, the worst edge's difference, or the edge counts
 where they differ; `unresolved` where the emulated pulses are under two samples (the CPU
-burst at 24 MHz: only a faster analyzer can check it). `fit` gives emulated = slope x real
+burst, and at 12 MHz the 4 MHz SPI clock: only a faster analyzer can check them). `fit` gives emulated = slope x real
 + offset with the slope's uncertainty from the sampling:
 
 - **Peripheral-timed segments** (LEDC, RMT, UART, SPI, I2C): slope 1 within the crystal's

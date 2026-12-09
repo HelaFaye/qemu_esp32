@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The emulated half of the GPIO validation: boot the app on the emulated SuperMini with
 the logic analyzer on GPIO1-10, record until two passes are done, and write the second
-pass as the real analyzer's channels would be: D0-D9 at 24 MHz (la/la.py sr).
+pass as the real analyzer's channels would be: D0-D9 at 12 MHz (la/la.py sr).
 
-    capture.py FLASH.bin WORKDIR [--rate 24e6] [--icount SHIFT]
+    capture.py FLASH.bin WORKDIR [--rate 12e6] [--icount SHIFT]
 
 WORKDIR/emulated.vcd (everything from boot, ns), WORKDIR/emulated.sr (pass 1 alone, from
 1 ms before its first sync pulse; PulseView: File > Open) and WORKDIR/window (that
@@ -50,7 +50,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("flash")
     p.add_argument("work")
-    p.add_argument("--rate", type=float, default=24e6)
+    p.add_argument("--rate", type=float, default=12e6)   # an FX2 analyzer on 10 channels
     p.add_argument("--icount", type=int)
     a = p.parse_args()
     os.makedirs(a.work, exist_ok=True)
