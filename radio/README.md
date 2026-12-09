@@ -45,5 +45,31 @@ on. Below the demodulator's SNR limit for the spreading factor (SF7 -7.5 dB to S
 -20 dB, from Semtech's SX1261/2 datasheet) a packet is lost; within 3 dB above it, some
 arrive corrupted.
 
-Tests: `test_airhub.py`, `test_environment.py`. Plans (moving nodes, interferers as
+**Other path loss models** (`propagation.py`, ported from
+[circuitRF](https://github.com/potatobeanradio/circuitRF)'s propagation library, MIT:
+`LICENSE.circuitRF`), chosen with `"path_loss"`; each refuses outside its source's range:
+
+```json
+"path_loss": {"model": "itu_p1238", "environment": "office", "los": true, "nlos": ["0-2"],
+              "building": "office"},
+"fading": {"kind": "rician", "k_db": 6},
+"freq_mhz": 2400
+```
+
+- `itu_p1238`: ITU-R P.1238-13 indoor (office, corridor, industrial, conference; line of
+  sight or not, per pair with `nlos`), its shadowing sigma unless `shadowing_db` is given,
+  and Table 5's floor loss between nodes with different `"floor"`s. 0.3 GHz up (corridor
+  and industrial non-line-of-sight from 0.625), 2 to 27 m in an office: it covers 868/915
+  MHz LoRa and 2.4 GHz indoors. The coefficients are circuitRF's transcription,
+  not checked against the ITU text here.
+- `two_ray`: the direct and the ground-reflected ray over flat ground (`eps_r`, `sigma`
+  S/m, `polarization`), heights from the nodes' z.
+- `free_space`, and `log_distance` (the default, as above).
+- `fading`: each packet's small-scale fading, Rician with `k_db` or Rayleigh.
+
+With `freq_mhz` the hub checks every pair when it starts and refuses a configuration a
+model can't answer; otherwise a packet on a refused path is lost, and said once.
+Checked against circuitRF's independent reference values (`test_propagation.py`).
+
+Tests: `test_airhub.py`, `test_environment.py`, `test_propagation.py`. Plans (moving nodes, interferers as
 packets, recording and replay): [stress testing](../docs/stress-testing.md).
