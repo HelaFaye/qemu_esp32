@@ -1,7 +1,7 @@
-From c14033dab0db16b8d4a64babb39b578ada8c83f8 Mon Sep 17 00:00:00 2001
-From: Claude <noreply@anthropic.com>
+From 32bb47a3e03d8832a872d0287e97e10da2ca7808 Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
 Date: Mon, 14 Dec 2026 11:13:39 +0000
-Subject: [PATCH 42/42] esp32.uart: the receive timeout again after INT_CLR
+Subject: [PATCH 42/43] esp32.uart: the receive timeout again after INT_CLR
  while bytes wait
 
 Clearing RXFIFO_TOUT with bytes still in the FIFO now re-arms the
@@ -18,7 +18,7 @@ fails without the fix.
  create mode 100644 tests/qtest/esp32s3-uart-rx-timeout-test.c
 
 diff --git a/hw/char/esp32_uart.c b/hw/char/esp32_uart.c
-index e15f133d..c69310da 100644
+index e15f133..c69310d 100644
 --- a/hw/char/esp32_uart.c
 +++ b/hw/char/esp32_uart.c
 @@ -162,6 +162,14 @@ static void uart_write(void *opaque, hwaddr addr,
@@ -38,7 +38,7 @@ index e15f133d..c69310da 100644
              s->rxfifo_ovf = false;
 diff --git a/tests/qtest/esp32s3-uart-rx-timeout-test.c b/tests/qtest/esp32s3-uart-rx-timeout-test.c
 new file mode 100644
-index 00000000..5ac65a39
+index 0000000..5ac65a3
 --- /dev/null
 +++ b/tests/qtest/esp32s3-uart-rx-timeout-test.c
 @@ -0,0 +1,104 @@
@@ -147,7 +147,7 @@ index 00000000..5ac65a39
 +    return g_test_run();
 +}
 diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
-index 58ee8b5b..3e95e7e0 100644
+index 58ee8b5..3e95e7e 100644
 --- a/tests/qtest/meson.build
 +++ b/tests/qtest/meson.build
 @@ -275,7 +275,7 @@ qtests_riscv32 = \

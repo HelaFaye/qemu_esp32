@@ -73,6 +73,7 @@ input), with none of its code (AGPL-3.0 + Commons Clause):
   patches; still 22 programs (0041 and 0043 add tests to existing ones).
 - Commits 1f4ac39 and 6a2702e (another session) are authored as Claude with co-author and
   session trailers, against this repo's rule; they're pushed, so they stay as they are.
+  Patch 0042's file is regenerated as HelaFaye (its date and content unchanged).
 
 ### Seams tied
 
