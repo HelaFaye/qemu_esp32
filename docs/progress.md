@@ -75,6 +75,25 @@ input), with none of its code (AGPL-3.0 + Commons Clause):
   session trailers, against this repo's rule; they're pushed, so they stay as they are.
   Patch 0042's file is regenerated as HelaFaye (its date and content unchanged).
 
+### CI evidence
+
+All ten jobs green (build-and-test, examples, qemu, gpio-validate, fault-injection,
+gbagate, meshcore-bare, t-deck, t-display-s3, wifi-start) on:
+
+- 8c0d9ea, pinsim: [qemu](https://github.com/HelaFaye/qemu_esp32/actions/runs/49282469818),
+  gpio-validate capturing with la-drive in the same run;
+- 0722239, 0041-0043: [qemu and firmware](https://github.com/HelaFaye/qemu_esp32/actions/runs/49284226064);
+- 8cfcacb, the audit fixes: [qemu and firmware](https://github.com/HelaFaye/qemu_esp32/actions/runs/49285944510);
+- e8d0ea7, 0042 as HelaFaye: [qemu and firmware](https://github.com/HelaFaye/qemu_esp32/actions/runs/49286341120).
+
+One red run: gbagate on 6a2702e (the other session's merge),
+[job](https://github.com/HelaFaye/qemu_esp32/actions/runs/49283202515/job/151632927842). The
+devkit's encoder checks failed: "a turn of the encoder changes the screen" and the two after
+it. The same model code passed on 8c0d9ea (without 0042), 0722239, 8cfcacb and e8d0ea7. The
+check waits by the host's clock: 2 s after boot, then 2 s for the screen to change after a
+turn. A slow runner can fall short of that in emulated time, so the check is load-sensitive.
+That is not shown to be the cause, and the check is not fixed here.
+
 ### Seams tied
 
 - **The two fading models.** The air hub's per-packet fading (radio/propagation.py) and the
