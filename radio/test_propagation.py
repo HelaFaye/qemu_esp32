@@ -73,6 +73,20 @@ def test_fading_statistics():
     assert p.fading_db(rng, None) == 0.0
 
 
+@pytest.mark.parametrize("kind,k_db,below_db,expected", [
+    ("rayleigh", None, -10.0, 0.0952),       # 1 - exp(-0.1)
+    ("rician", 10.0, -3.0, 0.0999),          # the Rician CDF, integrated numerically
+])
+def test_fading_matches_the_sdr_model(kind, k_db, below_db, expected):
+    # The same closed-form points the QEMU SDR model's fading is checked against
+    # (esp32s3-sdr-test, fading-distribution), so the air hub's per-packet fading and the
+    # SDR's fading over time are the same distribution
+    rng = random.Random(11)
+    n = 40000
+    below = sum(p.fading_db(rng, kind, k_db) < below_db for _ in range(n))
+    assert below / n == pytest.approx(expected, abs=0.006)          # about 4 sigma
+
+
 def environment(path_loss, nodes, **extra):
     cfg = {"path_loss": path_loss, "nodes": nodes, "noise_figure_db": 6.0, **extra}
     return Environment(cfg, random.Random(1))

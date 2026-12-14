@@ -38,6 +38,9 @@ DEFAULTS = {
     # VIH 2.0 V); a typical LVTTL input switches near 1.4 V. Hysteresis 0: none assumed
     "threshold": 1.4,
     "hysteresis": 0.0,
+    # F: the board's trace from the chip to the probe point, added to c_pin; per pin, from
+    # kicad/rfcheck.py --board-json (circuitRF's Z0 and length)
+    "c_trace": 0.0,
     # per-pin overrides and the board's own resistors: {"GPIO9": {"r_up": 4700}, ...}
     "pins": {},
 }
@@ -50,8 +53,16 @@ class Board:
         self.cfg = c
 
     @classmethod
-    def load(cls, path):
-        return cls(json.load(open(path)) if path else None)
+    def load(cls, paths):
+        """From a JSON file, or several comma-separated (later ones win; their pins merge
+        pin by pin: e.g. your board's pull-ups and kicad/rfcheck.py's c_trace)"""
+        cfg = {"pins": {}}
+        for path in filter(None, (paths or "").split(",")):
+            more = json.load(open(path))
+            for pin, vals in more.pop("pins", {}).items():
+                cfg["pins"].setdefault(pin, {}).update(vals)
+            cfg.update(more)
+        return cls(cfg)
 
     def pin(self, name):
         """One pin's values: the board-wide ones with its overrides"""
@@ -118,7 +129,7 @@ def pin_events(cap, name):
 def simulate_pin(cap, name, board, end=None):
     """The analyzer's view of one pin: its changes [(t, level)], the first at t = 0"""
     p = board.pin(name)
-    c = p["c_pin"]
+    c = p["c_pin"] + p.get("c_trace", 0.0)
     hi = p["threshold"] + p["hysteresis"] / 2
     lo = p["threshold"] - p["hysteresis"] / 2
     ev = pin_events(cap, name)

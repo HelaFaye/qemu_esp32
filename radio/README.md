@@ -65,7 +65,10 @@ arrive corrupted.
 - `two_ray`: the direct and the ground-reflected ray over flat ground (`eps_r`, `sigma`
   S/m, `polarization`), heights from the nodes' z.
 - `free_space`, and `log_distance` (the default, as above).
-- `fading`: each packet's small-scale fading, Rician with `k_db` or Rayleigh.
+- `fading`: each packet's small-scale fading, Rician with `k_db` or Rayleigh. The same
+  distribution as the S3 SDR model's `fade=` (patch 0040, which also follows it in time):
+  both are tested against the same closed-form points (Rayleigh 9.52 % of draws below
+  -10 dB, Rician K = 10 dB 9.99 % below -3 dB).
 
 With `freq_mhz` the hub checks every pair when it starts and refuses a configuration a
 model can't answer; otherwise a packet on a refused path is lost, and said once.

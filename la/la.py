@@ -38,7 +38,7 @@ from capture import Capture, read, write_sr  # noqa: E402
 from pinsim import Board, has_drive, simulate  # noqa: E402
 
 RATE = 12e6     # S/s: a cheap FX2 analyzer on 10 channels (what gpio-validate assumes)
-BOARD_HELP = ("board.json: the board and analyzer for the emulated pins' analog edges "
+BOARD_HELP = ("board.json[,more.json]: the board and analyzer for the emulated pins' analog edges "
               "(pinsim.py); default: pinsim's defaults if the capture has la-drive's wires; "
               "none: the emulator's ideal edges")
 

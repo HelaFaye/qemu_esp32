@@ -34,6 +34,28 @@ input), with none of its code (AGPL-3.0 + Commons Clause):
 - pinsim's values (15 pF, 1.4 V threshold, 45 kOhm, 40 Ohm) are estimates. Whether its
   edges or the ideal ones match the HW-747 waits for the real capture.
 
+### Seams tied
+
+- **The two fading models.** The air hub's per-packet fading (radio/propagation.py) and the
+  SDR model's fading over time (0040) are now tested against the same closed-form points:
+  Rayleigh P(power < -10 dB) = 0.0952 and Rician K = 10 dB P(< -3 dB) = 0.0999.
+  - radio/: within 0.006 over 40,000 draws.
+  - Patch 0043 (test only): within 0.05 over 300 seeds. This run gave 0.093 and 0.067;
+    over 1200 seeds, 0.097 and 0.102.
+  - A Python model of the C formula (16 sinusoids, fd = 0) gives 0.093 and 0.103 over
+    200,000 draws, so the 16-term sum is close enough to Gaussian here.
+- **kicad/rfcheck.py to la/pinsim.py.** Each trace gets its capacitance from circuitRF's Z0
+  and length, with eps_eff from the stackup (Hammerstad). Labelled an estimate: on the
+  fixture, Hammerstad's own Z0 is 135 ohm against circuitRF's 130.8.
+  - `--pins ... --board-json` writes per-pin `c_trace`; pinsim adds it to `c_pin`.
+  - `--board a.json,b.json` merges board files pin by pin.
+  - Checked live with circuitRF 1.10.4: the fixture's 4 mm trace is 0.175 pF. Board traces
+    are small next to the wire and the analyzer's input.
+- **la.py's rate.** Its default is now 12e6, like gpio-validate's capture and docs.
+- **Left as it is, by design.** Nothing here reads AllTheFish's `pinout.json`. qemu_esp32
+  is the framework, and boards that use it keep their own data. gpio-validate's pin map is
+  this repo's, printed on its console.
+
 ## 2026-12-09 — From circuitRF: propagation models, an SDR channel, trace analysis
 
 [potatobeanradio/circuitRF](https://github.com/potatobeanradio/circuitRF) (MIT, read at

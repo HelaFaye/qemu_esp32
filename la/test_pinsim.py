@@ -116,3 +116,20 @@ $end
     assert out.names == ["GPIO1"]
     tau = 45e3 * C
     assert out.changes["GPIO1"][1][0] == pytest.approx(10e-6 + rise(tau), rel=1e-9)
+
+
+def test_trace_capacitance_adds_to_the_pin():
+    # rfcheck's per-pin c_trace: the same release, 15 + 5 pF, a third slower
+    c = cap([(0, 0), (10e-6, 1)], [(0, 1), (10e-6, 0)], [(0, 1)])
+    base = simulate_pin(c, "GPIO1", Board())[1][0] - 10e-6
+    more = simulate_pin(c, "GPIO1", board(c_trace=5e-12))[1][0] - 10e-6
+    assert more == pytest.approx(base * 20 / 15, rel=1e-9)
+
+
+def test_board_files_merge_pin_by_pin(tmp_path):
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_text('{"threshold": 1.5, "pins": {"GPIO9": {"r_up": 4700}}}')
+    b.write_text('{"pins": {"GPIO9": {"c_trace": 2e-12}, "GPIO10": {"c_trace": 1e-12}}}')
+    p = Board.load("%s,%s" % (a, b)).pin("GPIO9")
+    assert (p["threshold"], p["r_up"], p["c_trace"], p["c_pin"]) == (1.5, 4700, 2e-12, 15e-12)
+    assert Board.load(None).pin("GPIO9")["c_trace"] == 0.0

@@ -1,0 +1,77 @@
+From 4ec37b6185fbe4fae2995fd281598a62458fcf99 Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
+Date: Mon, 14 Dec 2026 12:12:24 +0000
+Subject: [PATCH 43/43] esp32s3.sdr: test the fading's distribution against the
+ closed form
+
+test_fading checked the mean power and that the gain moves; not the
+distribution. fading-distribution draws 300 fixed fades (fd=0, one a
+seed) and counts those below a level:
+
+- Rayleigh: P(power < -10 dB) = 1 - exp(-0.1) = 0.0952
+- Rician, K = 10 dB: P(power < -3 dB) = 0.0999 (its CDF integrated)
+
+within 0.05 (3 sigma at 300 draws). qemu_esp32's air hub checks its
+per-packet fading against the same two numbers, so the two models
+agree. Over 1200 seeds the model gives 0.097 and 0.102.
+---
+ tests/qtest/esp32s3-sdr-test.c | 37 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 37 insertions(+)
+
+diff --git a/tests/qtest/esp32s3-sdr-test.c b/tests/qtest/esp32s3-sdr-test.c
+index a55162f..da742ab 100644
+--- a/tests/qtest/esp32s3-sdr-test.c
++++ b/tests/qtest/esp32s3-sdr-test.c
+@@ -304,6 +304,42 @@ static void test_fading(void)
+     qtest_quit(qts);
+ }
+ 
++/*
++ * The fading's distribution, over seeds (fd=0: one fixed draw each): the fraction of draws
++ * below a level against the closed form. qemu_esp32's radio/test_propagation.py checks the
++ * air hub's per-packet fading against the same two numbers, so the two models agree:
++ * Rayleigh P(power < -10 dB) = 1 - exp(-0.1) = 0.0952; Rician K = 10 dB P(power < -3 dB) =
++ * 0.0999 (its CDF integrated numerically). 300 draws: 3 sigma is 0.05.
++ */
++static void test_fading_distribution(void)
++{
++    QTestState *qts = qtest_init("-machine esp32s3");
++    qtest_writel(qts, HOP_REG, 37u << 20);
++    static const struct {
++        const char *scene;
++        double below_db, p;
++    } cases[] = {
++        { "tone,f=2437.25,a=200,fade=rayleigh", -10, 0.0952 },
++        { "tone,f=2437.25,a=200,fade=rician,k=10", -3, 0.0999 },
++    };
++    for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
++        set_scene(qts, cases[c].scene);
++        const int n = 300;
++        int below = 0;
++        for (int seed = 1; seed <= n; seed++) {
++            QDict *r = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': {'path': "
++                                 "'/machine/soc/sdr', 'property': 'seed', 'value': %d}}", seed);
++            qobject_unref(r);
++            const double a = tone_now(qts, 640) / 200;              /* 10 cycles of 250 kHz */
++            below += 20 * log10(MAX(a, 1e-6)) < cases[c].below_db;
++        }
++        g_test_message("%s: %.3f below %g dB (closed form %.4f)", cases[c].scene,
++                       (double)below / n, cases[c].below_db, cases[c].p);
++        g_assert_cmpfloat(fabs((double)below / n - cases[c].p), <, 0.05);
++    }
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -314,5 +350,6 @@ int main(int argc, char **argv)
+     qtest_add_func("/esp32s3/sdr/am-burst", test_am_burst);
+     qtest_add_func("/esp32s3/sdr/echo", test_echo);
+     qtest_add_func("/esp32s3/sdr/fading", test_fading);
++    qtest_add_func("/esp32s3/sdr/fading-distribution", test_fading_distribution);
+     return g_test_run();
+ }
+-- 
+2.43.0
+

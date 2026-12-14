@@ -41,7 +41,9 @@ labelled with where it came from; all are estimates until a real capture fits th
  "r_drive": 40.0, "pins": {"GPIO9": {"r_up": 4700}, "GPIO10": {"r_up": 4700}}}
 ```
 
-`--board none` keeps the ideal edges. A VCD without drive wires is used as recorded. The
+Several files merge, pin by pin (`--board mine.json,traces.json`); `c_trace`, a pin's board
+trace, comes from [kicad/rfcheck.py](../kicad/README.md#the-traces-with-circuitrf-optional)
+`--board-json`. `--board none` keeps the ideal edges. A VCD without drive wires is used as recorded. The
 picture of a pin (a source behind an output resistance, pull resistors, an input threshold
 with hysteresis) follows how [BetterSPICE](https://github.com/arwidcool/BetterSPICE) models
 an MCU's GPIO; this is a separate implementation and contains none of its code (its licence,

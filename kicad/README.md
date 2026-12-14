@@ -54,5 +54,18 @@ circuitRF's checks need what a .kicad_pcb doesn't say (which layer is the ground
 the outline's function); they're listed as not run, with circuitRF's reason. Tests
 (`test_rfcheck.py`) run on saved reports without circuitRF, and against it when installed.
 
+Each trace also gets its capacitance, C = length sqrt(eps_eff) / (c Z0), eps_eff from the
+stackup's dielectric beside it (Hammerstad's microstrip formula; eps_r, an upper bound, for
+other line types). For the logic analyzer's pin model, name the nets on the chip's pins:
+
+```sh
+kicad/rfcheck.py my-board.kicad_pcb --pins GPIO9=SDA,GPIO10=SCL --board-json traces.json
+la/la.py compare real.sr emulated.vcd ... --board my-board.json,traces.json
+```
+
+`traces.json` holds each pin's `c_trace`, which [pinsim](../la/README.md#the-pins-analog-side-pinsimpy)
+adds to the pad, wire and analyzer capacitance. A few cm of trace is a pF or two; the jumper
+wire and the analyzer's input usually weigh more.
+
 Next (docs/stress-testing.md, 5): from those numbers and the routing (lengths, nets side
 by side, distance to the antenna) to bus-noise rates per net, and a KiCad action plugin.

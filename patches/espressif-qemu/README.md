@@ -47,6 +47,7 @@ in `BASE`; `build.sh [dir]` fetches it, applies them and builds `qemu-system-xte
 | 0039 | `esp32s3.i2c`: the transaction's timeline from the chip's timing registers (SCL low/high/wait, SDA hold, START/repeated START/STOP setup and hold, in I2C clock cycles), its interrupts at the end; SCL and SDA (I2CEXTn's 89/90, 91/92, open drain) and the device's ACKs and data on SDA drawn on it while the logic analyzer records them. The GPIO's new `sig-low` lets a bus device hold a signal's pins low (wired AND) |
 | 0040 | `esp32s3.sdr` (0028): a channel between each tone or AM source and the receiver, after circuitRF's models: `fade=rayleigh|rician` (`k` dB, Doppler `fd` Hz; 16 sinusoids, following virtual time, seeded) and up to four `echo=ns:dB[:deg]` copies, each delayed and turned by its delay at the RF frequency. For gbagate's Wireless Adapter decoder against a believable 2.4 GHz signal, not a perfect one |
 | 0041 | `esp32s3.gpio` (0029): `la-drive=on` records each pin's drive (`GPIOn.oe`: the chip's push-pull or open-drain low, a bus device's low, an outside drive) and the chip's pull (`GPIOn.pull`: 1, 0, z) beside its level, for `la/pinsim.py`'s analog edges. Off by default; the level wires are unchanged |
+| 0043 | `esp32s3.sdr` (0040): a test only. The fading's distribution over 300 seeds against the closed form (Rayleigh P(< -10 dB) 0.0952, Rician K = 10 dB P(< -3 dB) 0.0999), the same points radio/'s per-packet fading is tested at |
 
 ## Wiring a board
 
