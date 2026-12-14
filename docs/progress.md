@@ -2,7 +2,7 @@
 
 _Last updated: 2026-12-14 (America/Los_Angeles)_
 
-## 2026-12-14 — Patch 0041: the UART's receive timeout after INT_CLR
+## 2026-12-14 — Patch 0042: the UART's receive timeout after INT_CLR
 
 Found by gbagate's MMO tests: under CPU load, one server message stayed in a board's UART2 RX
 FIFO, in the tunnel stand-in, for 900 s while the other boards got theirs. The sequence: the
@@ -11,14 +11,46 @@ timer, which fires again before the handler's INT_CLR; INT_CLR clears that secon
 too. The bytes stay below the full threshold (120) until more arrive. A probe showed 15 bytes
 held, INT_RAW without TOUT, TOUT enabled.
 
-- **Patch 0041**, `esp32.uart`: INT_CLR of RXFIFO_TOUT with `rx_cnt > 0` arms the timeout
+- **Patch 0042**, `esp32.uart`: INT_CLR of RXFIFO_TOUT with `rx_cnt > 0` arms the timeout
   again (`esp32_uart_set_rx_timeout`).
 - **`esp32s3-uart-rx-timeout-test`** (new): the sequence above through a socket on UART0.
   Without the fix it fails at the second timeout (line 84); with it, it passes.
 
-Verified locally: the 41 patches apply to BASE 7411393 and build; every QTest in CI's list
+Verified locally: the 42 patches apply to BASE 7411393 and build; every QTest in CI's list
 passes (22 programs, the new one included). gbagate's own check (every board gets every
 server message) is being rebuilt against this patch; its result goes in gbagate's doc/MMO.md.
+
+## 2026-12-14 — The pins' analog side: la-drive (0041) and la/pinsim.py
+
+The emulator's pin edges are ideal; a real analyzer sees a voltage cross its threshold, and
+a pin held only by a pull resistor gets there hundreds of ns late. Inspired by how
+BetterSPICE models an MCU's GPIO (a source behind an output resistance, pulls, a Schmitt
+input), with none of its code (AGPL-3.0 + Commons Clause):
+
+- **Patch 0041**: the GPIO model's `la-drive=on` adds `GPIOn.oe` (driven or not) and
+  `GPIOn.pull` (1, 0, z) beside each recorded level. qtest `logic_analyzer_drive`: an
+  open-drain pin on its pull-up, driven low, released, driven low again.
+- **la/pinsim.py**: each pin between two changes is a Thevenin source charging its
+  capacitance; the threshold crossing is closed-form. `la.py sr/compare/fit` apply it when
+  the VCD has drive wires (`--board board.json` for the board's values, `--board none` for
+  the ideal edges); `la.py`'s default rate is now 12e6, as everywhere else.
+- **gpio-validate's capture.py** records with `la-drive`.
+
+### Verified (locally, this session)
+
+- `esp32s3-gpio-test` 7/7, and every `esp32s3-*` qtest passes with 0041; the 41 patches
+  apply from BASE and equal the tree.
+- `python3 -m pytest la/`: 16 pass (pinsim against closed-form crossings, from the true
+  starting voltage; `la.py sr` end to end on a drive-wired VCD).
+- `capture.py --icount 2` on gpio-validate: pass 1 found, every channel moves. pinsim moves
+  driven edges by about 1 ns and pull-up releases by about 372 ns (I2C on GPIO9/10, and each
+  pin as its segment hands it back), so 5 channels now differ from the earlier stand-in
+  "real" capture (made from ideal edges) beyond 100 ns; `--board none` matches it.
+
+### Not verified
+
+- pinsim's values (15 pF, 1.4 V threshold, 45 kOhm, 40 Ohm) are estimates. Whether its
+  edges or the ideal ones match the HW-747 waits for the real capture.
 
 ## 2026-12-09 — From circuitRF: propagation models, an SDR channel, trace analysis
 

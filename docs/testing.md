@@ -11,7 +11,7 @@ patched tree, `tests/qtest/`:
 | Test | Covers |
 |---|---|
 | `esp32s3-intmatrix-test` | The interrupt matrix's status registers |
-| `esp32s3-gpio-test` | Pins, the GPIO matrix, IO_MUX pulls, interrupts |
+| `esp32s3-gpio-test` | Pins, the GPIO matrix, IO_MUX pulls, interrupts, the logic analyzer (with `la-drive`'s drive and pull wires) |
 | `esp32s3-gpspi-test` | GP-SPI2/3: chip selects, phases, timing, GDMA; the pins from the analyzer's VCD in modes 0 and 3 (CS until TRANS_DONE, every SCLK edge and MOSI bit at 10 MHz) |
 | `esp32s3-spi-devices-test` | ILI9341, XPT2046, SD; a display's power domain; noise on its wires |
 | `esp32s3-i2c-test` | I2C0/1: transfers, NACKs, long writes; the pins from the analyzer's VCD with a TMP105 (START, address, ACKs, repeated START, its bytes, NACK, STOP; SCL low and high to the ns) |
@@ -48,7 +48,7 @@ with `--enable-asan --enable-ubsan` and run the same tests with
 `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1`. Do this
 for a change to anything that parses what the guest or the network gives it.
 
-The Python tools have their own: `python3 -m pytest radio/ faults/ kicad/`.
+The Python tools have their own: `python3 -m pytest radio/ faults/ kicad/ la/`.
 
 ## Real firmware as test cases
 

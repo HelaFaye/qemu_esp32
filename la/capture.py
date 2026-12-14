@@ -105,7 +105,8 @@ def read_vcd(path):
         if tok in ("$dumpvars", "$end", "$dumpall", "$dumpon", "$dumpoff"):
             continue
         if tok[0] in "01xXzZ" and tok[1:] in ids:
-            level = 1 if tok[0] == "1" else 0
+            # 0 and 1; z (high impedance: a .pull wire with no pull) as 2, x as 0
+            level = 1 if tok[0] == "1" else 2 if tok[0] in "zZ" else 0
             name = ids[tok[1:]]
             rel = (t - (t0 or 0)) * scale
             ch = changes[name]
@@ -157,7 +158,7 @@ def read(path):
     return read_sr(path) if path.endswith(".sr") else read_vcd(path)
 
 
-def write_sr(capture, path, rate=24e6, names=None, rename=None):
+def write_sr(capture, path, rate=12e6, names=None, rename=None):
     """Sample a capture at `rate` into a sigrok session PulseView opens. names: the
     channels to keep, in order (default all); rename: {name: label} for the file."""
     names = list(names or capture.names)

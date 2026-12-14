@@ -57,7 +57,9 @@ def main():
     vcd = os.path.abspath(os.path.join(a.work, "emulated.vcd"))
     mask = sum(1 << n for n in PINS)
     extra = ["-global", "driver=esp32s3.gpio,property=la-pins,value=%d" % mask,
-             "-global", "driver=esp32s3.gpio,property=la-file,value=%s" % vcd]
+             "-global", "driver=esp32s3.gpio,property=la-file,value=%s" % vcd,
+             # each pin's drive and pull too: la.py draws the analog edges from them
+             "-global", "driver=esp32s3.gpio,property=la-drive,value=on"]
     if a.icount is not None:
         extra += ["-icount", "shift=%d,sleep=off" % a.icount]
     node = boot("esp32s3-supermini", a.flash, a.work, name="gpio-validate", extra=extra)
