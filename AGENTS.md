@@ -81,11 +81,11 @@ Verified GitHub fork metadata: parent repository is `Ebiroll/qemu_esp32`.
 Track upstream QEMU and Espressif QEMU/ESP32 model sources independently, alongside ESP-IDF driver expectations and chip technical reference manuals. Model updates require device tests and real-firmware integration.
 
 
-## Branch-specific work focus: cross-project ESP32-S3 GPIO and I2SPI model validation
+## Cross-project ESP32-S3 GPIO and I2SPI model validation
 
-This branch carries cross-project ESP32-S3 model/firmware validation, including a standalone GPIO-validation target and I2SPI/fan-hub support patches. Keep reusable silicon models separate from board-specific firmware fixtures.
+This repository carries cross-project ESP32-S3 model/firmware validation, including a standalone GPIO-validation target and I2SPI/fan-hub support patches. Keep reusable silicon models separate from board-specific firmware fixtures.
 
-- Read the branch's `docs/plan.md`, `docs/progress.md`, `docs/testing.md`, firmware target READMEs, and `patches/espressif-qemu/README.md` before changing model or workflow behavior.
+- Read `docs/plan.md`, `docs/progress.md`, `docs/testing.md`, firmware target READMEs, and `patches/espressif-qemu/README.md` before changing model or workflow behavior.
 - Keep the exact Espressif QEMU base revision and ordered patch series pinned. A patch-application failure means no build or qtests ran; never report the later gates as passed.
 - GPIO model changes must cover GPIO matrix and IO_MUX routing, input/output enables, pulls, edge/level interrupts, reset, and external-drive behavior. Board validation firmware must print its selected pin map and distinguish firmware GPIO numbers from analyzer channels.
 - Keep SoC silicon behavior separate from board-level HW-747 wiring assumptions. QEMU pin routing cannot prove continuity, pad loading, logic voltage, USB recovery, or physical signal integrity.
