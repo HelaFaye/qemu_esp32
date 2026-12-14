@@ -2,6 +2,23 @@
 
 _Last updated: 2026-12-14 (America/Los_Angeles)_
 
+## 2026-12-14 — master and the work branch are one history again
+
+`master` had five commits adding AGENTS.md that `claude/determined-cray-ubv8bw` lacked, and
+the work branch had patches 0031-0043 that `master` lacked. Merge `c3b837e` has both; both
+branches were fast-forwarded to it (no rewrite). `master` is the canonical branch: it is
+Ebiroll/qemu_esp32 `master` (`7605793`, 0 behind) plus all of this fork's work. The two
+AGENTS.md versions differed only by the work branch's GPIO/I2SPI section, kept, with its
+"branch-specific" wording dropped. Draft #3 (low-speed LEDC outputs) targets `master` and
+conflicts; it needs updating by its owner.
+
+Also in this period (merged as #4, `c5bcec1`): patch 0033, `i2spi-chain` takes a full chain
+of 240 links (qtest `full-chain`: 240 `icm45686-spi`, each reached alone), and patch 0034,
+`SYSTEM_PLL_FREQ_SEL`'s encoding as on the chip (1 = 480 MHz), without which 0032 made
+every Arduino-ESP32 3.3 S3 app abort in `setCpuFrequencyMhz()` at boot. SlimeVR's tracker
+pins `c5bcec1` and measures with it how many sensors one tracker carries (its
+`docs/I2SPI.md` §14.2; emulation results, with `-icount shift=2,sleep=on`).
+
 ## 2026-12-14 — Patch 0042: the UART's receive timeout after INT_CLR
 
 Found by gbagate's MMO tests: under CPU load, one server message stayed in a board's UART2 RX
