@@ -1,7 +1,8 @@
-From ffd54ae6dbdcd9a0edc317d0ea09588b3e989f44 Mon Sep 17 00:00:00 2001
+From f117489b803070c431d6a171dab96e1d798cd14c Mon Sep 17 00:00:00 2001
 From: HelaFaye <dilsha21@gmail.com>
-Date: Mon, 14 Dec 2026 12:03:52 +0000
-Subject: [PATCH 41/41] esp32s3.gpio: la-drive, each recorded pin's drive and pull
+Date: Mon, 14 Dec 2026 12:24:16 +0000
+Subject: [PATCH 41/43] esp32s3.gpio: la-drive, each recorded pin's drive and
+ pull
 
 The logic analyzer recorded each pin's level only. A real pin's edges
 depend on what holds it: a driver switches it in a nanosecond, a pull
@@ -18,16 +19,22 @@ With la-drive=on, each recorded pin also gets two wires:
 qemu_esp32's la/pinsim.py reads them to draw the analog edges. Off by
 default; the level wires and their identifiers are unchanged.
 
-Test: logic_analyzer_drive, an open-drain pin on its pull-up, driven
-low, released, driven low again.
+la-pins and la-drive are now taken when a recording opens: set while one
+runs, they apply to the next. Before, a pin added to la-pins mid-way got
+values under an identifier the header never declared, which made the
+file unreadable.
+
+Tests: logic_analyzer_drive, an open-drain pin on its pull-up, driven
+low, released, driven low again; logic_analyzer_settings_mid_recording,
+which fails without the latch.
 ---
- hw/gpio/esp32s3_gpio.c          | 100 ++++++++++++++++++++++++++++++--
- include/hw/gpio/esp32s3_gpio.h  |   3 +
- tests/qtest/esp32s3-gpio-test.c |  47 +++++++++++++++
- 3 files changed, 146 insertions(+), 4 deletions(-)
+ hw/gpio/esp32s3_gpio.c          | 111 ++++++++++++++++++++++++++++++--
+ include/hw/gpio/esp32s3_gpio.h  |   5 ++
+ tests/qtest/esp32s3-gpio-test.c | 107 ++++++++++++++++++++++++++++++
+ 3 files changed, 216 insertions(+), 7 deletions(-)
 
 diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
-index c5e4fc9..0bca6bd 100644
+index c5e4fc9..ae7144a 100644
 --- a/hw/gpio/esp32s3_gpio.c
 +++ b/hw/gpio/esp32s3_gpio.c
 @@ -189,6 +189,22 @@ static int pin_level(ESP32S3GPIOState *s, int n)
@@ -93,11 +100,23 @@ index c5e4fc9..0bca6bd 100644
  static void la_close(ESP32S3GPIOState *s)
  {
      if (s->la) {
-@@ -268,31 +311,68 @@ static void la_open(ESP32S3GPIOState *s, Error **errp)
+@@ -262,37 +305,79 @@ static void la_open(ESP32S3GPIOState *s, Error **errp)
+         return;
+     }
+     setvbuf(s->la, NULL, _IOFBF, 1 << 16);
++    /* What this recording has: the pins and wires its header declares. la-pins and
++     * la-drive set while it runs apply to the next one (writing a wire the header
++     * didn't declare would make the file unreadable) */
++    s->la_rec_pins = s->la_pins;
++    s->la_rec_drive = s->la_drive;
+     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     fprintf(s->la, "$version qemu esp32s3.gpio logic analyzer $end\n"
+                    "$timescale 1 ns $end\n$scope module esp32s3 $end\n");
      for (int n = 0; n < PINS; n++) {
-         if ((s->la_pins >> n) & 1) {
+-        if ((s->la_pins >> n) & 1) {
++        if ((s->la_rec_pins >> n) & 1) {
              fprintf(s->la, "$var wire 1 %c GPIO%d $end\n", la_id(n), n);
-+            if (s->la_drive) {
++            if (s->la_rec_drive) {
 +                char id[3];
 +                la_id2(id, n, 0);
 +                fprintf(s->la, "$var wire 1 %s GPIO%d.oe $end\n", id, n);
@@ -108,9 +127,10 @@ index c5e4fc9..0bca6bd 100644
      }
      fprintf(s->la, "$upscope $end\n$enddefinitions $end\n#%" PRId64 "\n$dumpvars\n", now);
      for (int n = 0; n < PINS; n++) {
-         if ((s->la_pins >> n) & 1) {
+-        if ((s->la_pins >> n) & 1) {
++        if ((s->la_rec_pins >> n) & 1) {
              fprintf(s->la, "%d%c\n", (int)((s->level >> n) & 1), la_id(n));
-+            if (s->la_drive) {
++            if (s->la_rec_drive) {
 +                s->la_oe[n] = pin_driven(s, n);
 +                s->la_pull[n] = pin_pull(s, n);
 +                la_drive_value(s->la, n, 0, s->la_oe[n]);
@@ -137,7 +157,7 @@ index c5e4fc9..0bca6bd 100644
 +
 +static void la_edge(ESP32S3GPIOState *s, int n, int level)
 +{
-+    if (!s->la || !((s->la_pins >> n) & 1)) {
++    if (!s->la || !((s->la_rec_pins >> n) & 1)) {
 +        return;
 +    }
 +    la_time(s);
@@ -147,7 +167,7 @@ index c5e4fc9..0bca6bd 100644
 +/* The drive and pull wires of pin n, where they changed */
 +static void la_drive(ESP32S3GPIOState *s, int n)
 +{
-+    if (!s->la || !s->la_drive || !((s->la_pins >> n) & 1)) {
++    if (!s->la || !s->la_rec_drive || !((s->la_rec_pins >> n) & 1)) {
 +        return;
 +    }
 +    int oe = pin_driven(s, n), pull = pin_pull(s, n);
@@ -166,7 +186,7 @@ index c5e4fc9..0bca6bd 100644
  static void la_at_exit(Notifier *n, void *data)
  {
      ESP32S3GPIOState *s = container_of(n, ESP32S3GPIOState, la_exit);
-@@ -326,6 +406,16 @@ static void la_get_pins(Object *obj, Visitor *v, const char *name, void *opaque,
+@@ -326,6 +411,16 @@ static void la_get_pins(Object *obj, Visitor *v, const char *name, void *opaque,
      visit_type_uint64(v, name, &ESP32S3_GPIO(obj)->la_pins, errp);
  }
  
@@ -177,13 +197,13 @@ index c5e4fc9..0bca6bd 100644
 +
 +static void la_set_drive(Object *obj, bool value, Error **errp)
 +{
-+    ESP32S3_GPIO(obj)->la_drive = value;            /* takes effect when la-file opens */
++    ESP32S3_GPIO(obj)->la_drive = value;            /* for the next recording la-file opens */
 +}
 +
  static void la_set_pins(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
  {
      visit_type_uint64(v, name, &ESP32S3_GPIO(obj)->la_pins, errp);
-@@ -337,6 +427,7 @@ static void update_pins(ESP32S3GPIOState *s)
+@@ -337,6 +432,7 @@ static void update_pins(ESP32S3GPIOState *s)
      for (int n = 0; n < PINS; n++) {
          int old = (s->level >> n) & 1;
          int l = pin_level(s, n);
@@ -191,7 +211,16 @@ index c5e4fc9..0bca6bd 100644
          if (l == old) {
              continue;
          }
-@@ -595,6 +686,7 @@ static void esp32s3_gpio_init(Object *obj)
+@@ -531,7 +627,7 @@ bool esp32s3_gpio_signal_recorded(ESP32S3GPIOState *s, int sig)
+         return false;
+     }
+     for (int n = 0; n < PINS; n++) {
+-        if (!((s->la_pins >> n) & 1)) {
++        if (!((s->la_rec_pins >> n) & 1)) {
+             continue;
+         }
+         const int io = iomux_signal(s, n);
+@@ -595,6 +691,7 @@ static void esp32s3_gpio_init(Object *obj)
      s->la_pins = PIN_MASK;
      object_property_add_str(obj, "la-file", la_get_file, la_set_file);
      object_property_add(obj, "la-pins", "uint64", la_get_pins, la_set_pins, NULL, NULL);
@@ -200,24 +229,37 @@ index c5e4fc9..0bca6bd 100644
  
  static void esp32s3_gpio_realize(DeviceState *dev, Error **errp)
 diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
-index 7016108..77807f9 100644
+index 7016108..a160029 100644
 --- a/include/hw/gpio/esp32s3_gpio.h
 +++ b/include/hw/gpio/esp32s3_gpio.h
-@@ -75,6 +75,9 @@ typedef struct ESP32S3GPIOState {
+@@ -75,6 +75,11 @@ typedef struct ESP32S3GPIOState {
       * la_file as a VCD (PulseView imports it; qemu_esp32's tools/la make sigrok files) */
      char *la_file;
      uint64_t la_pins;
 +    bool la_drive;                              /* also each pin's drive and pull wires */
++    uint64_t la_rec_pins;                       /* la_pins and la_drive as the open */
++    bool la_rec_drive;                          /* recording's header declared them */
 +    uint8_t la_oe[ESP32S3_GPIO_PINS];           /* their last recorded values */
 +    uint8_t la_pull[ESP32S3_GPIO_PINS];
      FILE *la;
      int64_t la_last_ns;
      Notifier la_exit;
 diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
-index 20adbc7..ac3f683 100644
+index 20adbc7..c069eeb 100644
 --- a/tests/qtest/esp32s3-gpio-test.c
 +++ b/tests/qtest/esp32s3-gpio-test.c
-@@ -221,6 +221,52 @@ static void test_logic_analyzer(void)
+@@ -9,6 +9,10 @@
+ #include "qemu/osdep.h"
+ #include "qemu/bitops.h"
+ #include "libqtest.h"
++#include "qapi/qmp/qbool.h"
++#include "qapi/qmp/qnum.h"
++#include "qapi/qmp/qstring.h"
++#include "qapi/qmp/qdict.h"
+ 
+ #define GPIO            0x60004000
+ #define IO_MUX          0x60009000
+@@ -221,6 +225,106 @@ static void test_logic_analyzer(void)
      g_assert(strstr(vcd, mid));
  }
  
@@ -267,14 +309,70 @@ index 20adbc7..ac3f683 100644
 +    }
 +}
 +
++/* qom-set on the GPIO; value is a QObject (the property's type) */
++static void qom_set_gpio(QTestState *qts, const char *prop, QObject *value)
++{
++    QDict *r = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': {'path': "
++                         "'/machine/soc/gpio', 'property': %s, 'value': %p}}", prop, value);
++    g_assert(qdict_haskey(r, "return"));
++    qobject_unref(r);
++}
++
++/*
++ * la-pins and la-drive set while a recording runs apply to the next one: the running
++ * recording's header declared its wires, and a value for any other would make it
++ * unreadable
++ */
++static void test_logic_analyzer_settings_mid_recording(void)
++{
++    g_autofree char *p1 = NULL, *p2 = NULL;
++    int fd = g_file_open_tmp("esp32s3-la-XXXXXX.vcd", &p1, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    fd = g_file_open_tmp("esp32s3-la-XXXXXX.vcd", &p2, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    QTestState *qts = qtest_initf("-machine esp32s3 "
++                                  "-global driver=esp32s3.gpio,property=la-file,value=%s "
++                                  "-global driver=esp32s3.gpio,property=la-pins,value=32",
++                                  p1);                       /* Pin 5: '&' */
++    qtest_writel(qts, ENABLE_W1TS, BIT(5) | BIT(6));
++    qom_set_gpio(qts, "la-pins", QOBJECT(qnum_from_uint(96)));                      /* + pin 6: "'" */
++    qom_set_gpio(qts, "la-drive", QOBJECT(qbool_from_bool(true)));
++    qtest_clock_step(qts, 1000);
++    qtest_writel(qts, OUT_W1TS, BIT(5) | BIT(6));
++    qtest_clock_step(qts, 1000);
++    qom_set_gpio(qts, "la-file", QOBJECT(qstring_from_str(p2)));                        /* the next recording */
++    qtest_clock_step(qts, 1000);
++    qtest_writel(qts, OUT_W1TC, BIT(5) | BIT(6));
++    qtest_quit(qts);
++
++    g_autofree char *v1 = NULL, *v2 = NULL;
++    g_assert(g_file_get_contents(p1, &v1, NULL, NULL));
++    g_assert(g_file_get_contents(p2, &v2, NULL, NULL));
++    unlink(p1);
++    unlink(p2);
++    /* The first: pin 5 alone, as it began */
++    g_assert(strstr(v1, "$var wire 1 & GPIO5 $end"));
++    g_assert(!strstr(v1, "GPIO6") && !strstr(v1, ".oe") && !strstr(v1, "'"));
++    g_assert(strstr(v1, "\n1&\n"));
++    /* The second: pins 5 and 6 with their drive and pull wires */
++    g_assert(strstr(v2, "$var wire 1 ' GPIO6 $end"));
++    g_assert(strstr(v2, "$var wire 1 &~ GPIO5.oe $end"));
++    g_assert(strstr(v2, "$var wire 1 '^ GPIO6.pull $end"));
++    g_assert(strstr(v2, "\n0&\n0'\n"));
++}
++
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -230,5 +276,6 @@ int main(int argc, char **argv)
+@@ -230,5 +334,8 @@ int main(int argc, char **argv)
      qtest_add_func("/esp32s3/gpio/matrix", test_matrix);
      qtest_add_func("/esp32s3/gpio/interrupts", test_interrupts);
      qtest_add_func("/esp32s3/gpio/logic_analyzer", test_logic_analyzer);
 +    qtest_add_func("/esp32s3/gpio/logic_analyzer_drive", test_logic_analyzer_drive);
++    qtest_add_func("/esp32s3/gpio/logic_analyzer_settings_mid_recording",
++                   test_logic_analyzer_settings_mid_recording);
      return g_test_run();
  }
 -- 

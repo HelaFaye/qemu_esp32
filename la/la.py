@@ -16,7 +16,7 @@
       offset (least squares over paired edges). A slope off 1 is a rate the emulation
       gets wrong (a clock, or -icount's ns per instruction for the CPU-timed segments:
       the shift that fits them is printed); an offset is a fixed latency to model.
-  la.py edges CAPTURE
+  la.py edges CAPTURE [--all]
       each channel's edge count, first and last edge, shortest pulse
 
 The emulated side is sampled at --rate (12e6 default) as the real analyzer samples. If it
@@ -84,6 +84,8 @@ def cmd_sr(a):
 def cmd_edges(a):
     cap = windowed(a)
     for n in cap.names:
+        if "." in n and not a.all:
+            continue                        # la-drive's drive and pull wires (--all: them too)
         e = cap.edges(n)
         widths = [b - x for x, b in zip(e, e[1:])]
         print("%-10s %6d edges  first %s  last %s  shortest %s" % (
@@ -276,6 +278,7 @@ def main():
     e = sub.add_parser("edges")
     e.add_argument("capture")
     e.add_argument("--window", help="START:END in seconds")
+    e.add_argument("--all", action="store_true", help="la-drive's GPIOn.oe and .pull wires too")
     e.set_defaults(fn=cmd_edges)
     c = sub.add_parser("compare")
     c.add_argument("real")

@@ -6,7 +6,8 @@ The emulated S3's GPIO model records pad levels (patch 0029):
     -global driver=esp32s3.gpio,property=la-pins,value=0x3ffe      (pins 1-13; default all)
     -global driver=esp32s3.gpio,property=la-drive,value=on         (each pin's drive and pull too)
 
-or at run time: `qom-set /machine/soc/gpio la-file run.vcd` starts, `""` stops. The VCD
+or at run time: `qom-set /machine/soc/gpio la-file run.vcd` starts, `""` stops (`la-pins`
+and `la-drive` apply from the next recording that opens). The VCD
 has a wire per pin (GPIOn), virtual time in ns. PulseView: File > Import > Value Change
 Dump. Or convert it to PulseView's own format, sampled like your analyzer:
 

@@ -58,6 +58,14 @@ def test_trace_capacitance_for_pinsim():
     (t,) = s["nets"]["VDD"]
     assert t["c_pf"] == pytest.approx(4e-3 * math.sqrt(ee) / (299792458.0 * t["z0"][1]) * 1e12)
     assert t["c_pf"] == pytest.approx(0.175, abs=1e-3)                 # 4 mm: under a pF
+    # A solder mask with its own epsilon_r over the trace changes nothing: the core is
+    # what the trace is over (it used to take the mask, 10 um thick, as its dielectric)
+    masked = [("F.Mask", "Top Solder Mask", 0.01, 3.3), ("F.Cu", "copper", 0.035, None),
+              ("dielectric 1", "core", 1.51, 4.5), ("B.Cu", "copper", 0.035, None),
+              ("B.Mask", "Bottom Solder Mask", 0.01, 3.3)]
+    assert rfcheck.eps_eff(masked, "F.Cu", 250, "microstrip") == pytest.approx(ee)
+    assert rfcheck.eps_eff(masked, "B.Cu", 250, "microstrip") == pytest.approx(ee)
+    assert rfcheck.eps_eff(masked, "B.Cu", 250, "stripline") == 4.5
     board, missing = rfcheck.pin_board(s, {"GPIO9": "VDD", "GPIO10": "SDA"})
     assert board["pins"]["GPIO9"]["c_trace"] == pytest.approx(t["c_pf"] * 1e-12)
     assert missing == ["GPIO10 (SDA)"]

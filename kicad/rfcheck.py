@@ -62,8 +62,10 @@ def eps_eff(stack, layer, width_um, kind):
     if layer not in names:
         return None
     i = names.index(layer)
+    # Only the board's dielectrics (KiCad: "dielectric N", core or prepreg): a solder mask
+    # can carry an epsilon_r too, but it is 10-20 um over the trace, not what it's over
     near = [stack[j] for j in (i - 1, i + 1) if 0 <= j < len(stack)
-            and stack[j][3] is not None and stack[j][2]]
+            and stack[j][1] in ("core", "prepreg") and stack[j][3] is not None and stack[j][2]]
     if not near:
         return None
     if kind != "microstrip":

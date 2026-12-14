@@ -52,6 +52,28 @@ input), with none of its code (AGPL-3.0 + Commons Clause):
 - pinsim's values (15 pF, 1.4 V threshold, 45 kOhm, 40 Ohm) are estimates. Whether its
   edges or the ideal ones match the HW-747 waits for the real capture.
 
+### Audit of the day's commits, and fixes
+
+- **0041**: `la-pins` and `la-drive` set while a recording ran took effect at once, writing
+  values under identifiers its header never declared. They are now taken when a recording
+  opens. New qtest `logic_analyzer_settings_mid_recording` fails without it (GPIO6's values
+  in a file that declared GPIO5 only) and passes with it; `esp32s3-gpio-test` 8/8.
+- **kicad/rfcheck.py**: `eps_eff` took a solder mask with its own `epsilon_r` (10 um) as the
+  dielectric under a top-layer trace (eps_eff 3.10 against 2.95 on the fixture's numbers).
+  Only core and prepreg layers count now; the test fails without the fix.
+- **la.py edges** lists la-drive's wires only with `--all`.
+- **0042 (UART), an assumption, labelled here**: the model fires RXFIFO_TOUT again when
+  INT_CLR clears it with bytes still in the FIFO. The TRM says only that it comes when
+  receiving a byte takes longer than RX_TOUT_THRHD; that the chip fires it again after a
+  clear is **not checked against hardware or a document**. It matches what ESP-IDF's driver
+  needs to not lose bytes, which real boards don't. To check on a board: hold bytes in
+  the FIFO with TOUT enabled and its interrupt off, write INT_CLR, and read INT_RAW after
+  the threshold.
+- The 0042 entry above says "41 patches" and "22 programs": true when written. Now 43
+  patches; still 22 programs (0041 and 0043 add tests to existing ones).
+- Commits 1f4ac39 and 6a2702e (another session) are authored as Claude with co-author and
+  session trailers, against this repo's rule; they're pushed, so they stay as they are.
+
 ### Seams tied
 
 - **The two fading models.** The air hub's per-packet fading (radio/propagation.py) and the
