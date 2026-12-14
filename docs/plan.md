@@ -195,6 +195,13 @@ known to one sample.
    The real captures are kept as reference data, and CI runs compare against them, so
    a correction stays corrected.
 
+**The pins' analog side.** Edges a pull resistor makes are hundreds of ns slower than driven
+ones; the GPIO model records each pin's drive and pull (`la-drive`, 0041) and
+[`la/pinsim.py`](../la/README.md#the-pins-analog-side-pinsimpy) moves those edges to where the
+pin's RC network crosses the analyzer's threshold before comparing. Its board values
+(capacitance, threshold, pull resistance) are estimates until `fit`'s offsets on the
+pulled edges pin them down.
+
 Acceptance: peripheral-timed edges within one sample (83 ns at 12 MHz) plus 50 ppm; delays within
 1 %; decoded content identical.
 

@@ -98,8 +98,14 @@ la/la.py fit     real.sr run/emulated.vcd --map $M --sync D0 --icount 2 --rate 1
 ```
 
 Use the emulator's exact `emulated.vcd` (`emulated.sr` is for looking at in PulseView):
-both commands sample it at the real analyzer's rate first (`--rate`: your capture's), as
-your analyzer would have. They find the sync pulses (D0 high 4-50 us: the start-up's 3 us pulse
+both commands sample it at the real analyzer's rate first (`--rate`: your capture's, default
+12e6), as your analyzer would have. `capture.py` records each pin's drive and pull too
+(`la-drive`), so the edges a pull resistor makes (I2C, the open-drain segment, each pin as its
+segment releases it) are first moved to where they would cross your analyzer's threshold
+([pinsim](../../la/README.md#the-pins-analog-side-pinsimpy)). With external I2C pull-ups
+fitted, say so with `--board`, e.g. a file with
+`{"pins": {"GPIO9": {"r_up": 4700}, "GPIO10": {"r_up": 4700}}}`; `--board none` compares the
+ideal edges. They find the sync pulses (D0 high 4-50 us: the start-up's 3 us pulse
 isn't one), group them into passes and use the last whole pass of each capture (the first
 after a reset also does its drivers' set-up), and compare each segment from its own sync
 pulse, so one segment's difference doesn't shift the rest.

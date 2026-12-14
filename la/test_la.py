@@ -172,3 +172,33 @@ def test_fit(tmp_path):
     assert m, r.stdout
     # 300 ns late, to within a 24 MHz sample (both sides are sampled)
     assert float(m.group(1)) == pytest.approx(1.0, abs=1e-6) and abs(float(m.group(2)) - 300) < 42
+
+
+def test_sr_draws_the_analog_edges_from_la_drive(tmp_path):
+    # An open-drain pin released at 10 us to the internal pull-up: the analyzer sees it
+    # high about 370 ns later (45 kOhm x 15 pF); --board none keeps the emulator's edge
+    v = tmp_path / "d.vcd"
+    v.write_text("""$timescale 1 ns $end
+$var wire 1 * GPIO9 $end
+$var wire 1 *~ GPIO9.oe $end
+$var wire 1 *^ GPIO9.pull $end
+$enddefinitions $end
+#0
+$dumpvars
+0*
+1*~
+1*^
+$end
+#10000
+0*~
+1*
+#20000
+""")
+    la = os.path.join(os.path.dirname(os.path.abspath(__file__)), "la.py")
+    for board, want in ((None, 10.372e-6), ("none", 10e-6)):
+        out = tmp_path / ("%s.sr" % board)
+        cmd = [sys.executable, la, "sr", str(v), str(out), "--rate", "100e6"]
+        subprocess.run(cmd + (["--board", board] if board else []), check=True)
+        back = read_sr(str(out))
+        assert back.names == ["GPIO9"]                       # the drive wires dropped
+        assert back.edges("GPIO9") == [pytest.approx(want, abs=1e-8)]

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """The emulated GPIO's logic analyzer, on the host side.
 
-  la.py sr CAPTURE.vcd OUT.sr [--rate 24e6] [--map GPIO5=D1,...]
+  la.py sr CAPTURE.vcd OUT.sr [--rate 12e6] [--map GPIO5=D1,...] [--board B.json|none]
       a sigrok session PulseView opens (File > Open), sampled like a real analyzer
   la.py compare REAL.sr EMULATED.vcd --map D0=GPIO1,D1=GPIO2,... --sync D0
-      [--tol 100e-9] [--ppm 50] [--segments N] [--tail S]
+      [--tol 100e-9] [--ppm 50] [--segments N] [--tail S] [--rate 12e6] [--board B.json|none]
       Sync pulses are the sync channel's 4-50 us high pulses (a start-up glitch isn't
       one); pulses less than 0.1 s apart make a pass, and the last whole pass of each
       capture is used (N pulses: the emulated capture's; the last, as the first after a
@@ -19,6 +19,12 @@
   la.py edges CAPTURE
       each channel's edge count, first and last edge, shortest pulse
 
+The emulated side is sampled at --rate (12e6 default) as the real analyzer samples. If it
+was recorded with the GPIO model's la-drive (each pin's drive and pull wires), its edges are
+first moved to where the pin's voltage crosses the analyzer's threshold (pinsim.py: the
+driver or pull resistors charging the pin's capacitance; --board gives the board's values,
+--board none keeps the ideal edges).
+
 A capture is a sigrok session (.sr: PulseView's File > Save) or a VCD (the emulator's
 la-file; PulseView imports these too).
 """
@@ -28,7 +34,13 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from capture import read, write_sr  # noqa: E402
+from capture import Capture, read, write_sr  # noqa: E402
+from pinsim import Board, has_drive, simulate  # noqa: E402
+
+RATE = 12e6     # S/s: a cheap FX2 analyzer on 10 channels (what gpio-validate assumes)
+BOARD_HELP = ("board.json: the board and analyzer for the emulated pins' analog edges "
+              "(pinsim.py); default: pinsim's defaults if the capture has la-drive's wires; "
+              "none: the emulator's ideal edges")
 
 
 def parse_map(s):
@@ -39,8 +51,22 @@ def parse_map(s):
     return out
 
 
+def as_seen(cap, a):
+    """The emulated capture as a real analyzer's input would see it. With the GPIO model's
+    drive wires (la-drive) or --board, each pin's edges are moved to where its driver or
+    pulls and its capacitance cross the analyzer's threshold (pinsim.py); --board none:
+    the emulator's ideal edges. The drive and pull wires are dropped either way."""
+    board = getattr(a, "board", None)
+    if board != "none" and (board or has_drive(cap)):
+        return simulate(cap, Board.load(board))
+    names = [n for n in cap.names if "." not in n]
+    return Capture(names, {n: cap.changes[n] for n in names}, cap.duration)
+
+
 def windowed(a):
     cap = read(a.capture)
+    if getattr(a, "board", "skip") != "skip":
+        cap = as_seen(cap, a)               # before the window: each pin's past counts
     if getattr(a, "window", None):
         t0, t1 = (float(v) for v in a.window.split(":"))
         cap = cap.window(t0, t1)
@@ -136,7 +162,7 @@ def last_len(sr, se, a):
 
 
 def cmd_compare(a):
-    real, emu = read(a.real), read(a.emulated)
+    real, emu = read(a.real), as_seen(read(a.emulated), a)
     exact = emu
     if a.rate:
         emu = emu.resample(a.rate)          # as the real analyzer would have recorded it
@@ -190,7 +216,7 @@ def cmd_compare(a):
 
 def cmd_fit(a):
     import math
-    real, emu = read(a.real), read(a.emulated)
+    real, emu = read(a.real), as_seen(read(a.emulated), a)
     if a.rate:
         emu = emu.resample(a.rate)          # as the real analyzer would have recorded it
     sr, se, err = align(a, real, emu)
@@ -216,7 +242,7 @@ def cmd_fit(a):
             off = my - slope * mx
             # The slope's uncertainty from the sampling alone: each edge is known to one
             # sample (uniform error, rms q / sqrt(12)); over a short span that is large
-            q = 1.0 / (a.rate or 24e6)
+            q = 1.0 / (a.rate or RATE)
             err = (q / math.sqrt(12)) * math.sqrt(2) / math.sqrt(sxx) if sxx else float("inf")
             if k in cpu:
                 cpu_slopes.append(slope)
@@ -242,7 +268,8 @@ def main():
     s = sub.add_parser("sr")
     s.add_argument("capture")
     s.add_argument("out")
-    s.add_argument("--rate", type=float, default=24e6)
+    s.add_argument("--rate", type=float, default=RATE)
+    s.add_argument("--board", help=BOARD_HELP)
     s.add_argument("--map", help="NAME=LABEL,...: the channels to keep, renamed")
     s.add_argument("--window", help="START:END in seconds: only that part, its times from START")
     s.set_defaults(fn=cmd_sr)
@@ -261,9 +288,10 @@ def main():
     c.add_argument("--sync", required=True, help="the real capture's sync channel")
     c.add_argument("--tol", type=float, default=100e-9, help="seconds (default 100 ns)")
     c.add_argument("--ppm", type=float, default=50.0, help="clock error allowed (default 50)")
-    c.add_argument("--rate", type=float, default=24e6,
+    c.add_argument("--rate", type=float, default=RATE,
                    help="the real analyzer's sample rate: the emulated capture is sampled "
-                        "at it first (0: not); default 24e6")
+                        "at it first (0: not); default 12e6")
+    c.add_argument("--board", help=BOARD_HELP)
     c.set_defaults(fn=cmd_compare)
     f = sub.add_parser("fit")
     f.add_argument("real")
@@ -275,8 +303,9 @@ def main():
     f.add_argument("--tail", type=float, help="seconds the last segment runs (default: the longest other)")
     f.add_argument("--sync", required=True)
     f.add_argument("--icount", type=int, help="the shift the emulated capture ran with")
-    f.add_argument("--rate", type=float, default=24e6,
-                   help="the real analyzer's sample rate (default 24e6): the emulated capture "
+    f.add_argument("--board", help=BOARD_HELP)
+    f.add_argument("--rate", type=float, default=RATE,
+                   help="the real analyzer's sample rate (default 12e6): the emulated capture "
                         "is sampled at it, and it sets the slopes' uncertainty")
     f.add_argument("--cpu-segments", default="1,2",
                    help="segments timed by the CPU, for the -icount fit (default 1,2: "
