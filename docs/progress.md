@@ -1,6 +1,24 @@
 # QEMU project progress
 
-_Last updated: 2026-12-09 (America/Los_Angeles)_
+_Last updated: 2026-12-14 (America/Los_Angeles)_
+
+## 2026-12-14 — Patch 0041: the UART's receive timeout after INT_CLR
+
+Found by gbagate's MMO tests: under CPU load, one server message stayed in a board's UART2 RX
+FIFO, in the tunnel stand-in, for 900 s while the other boards got theirs. The sequence: the
+RXFIFO_TOUT timer fires and ESP-IDF's handler reads the FIFO; new bytes arrive and re-arm the
+timer, which fires again before the handler's INT_CLR; INT_CLR clears that second timeout
+too. The bytes stay below the full threshold (120) until more arrive. A probe showed 15 bytes
+held, INT_RAW without TOUT, TOUT enabled.
+
+- **Patch 0041**, `esp32.uart`: INT_CLR of RXFIFO_TOUT with `rx_cnt > 0` arms the timeout
+  again (`esp32_uart_set_rx_timeout`).
+- **`esp32s3-uart-rx-timeout-test`** (new): the sequence above through a socket on UART0.
+  Without the fix it fails at the second timeout (line 84); with it, it passes.
+
+Verified locally: the 41 patches apply to BASE 7411393 and build; every QTest in CI's list
+passes (22 programs, the new one included). gbagate's own check (every board gets every
+server message) is being rebuilt against this patch; its result goes in gbagate's doc/MMO.md.
 
 ## 2026-12-09 — From circuitRF: propagation models, an SDR channel, trace analysis
 
