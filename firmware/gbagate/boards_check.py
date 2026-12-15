@@ -77,6 +77,34 @@ def settled(node, path, quiet=0.4, limit=3.0):
     return last
 
 
+# s (host): how long an input gets to show on the screen. These boards run without -icount,
+# so on a loaded runner a redraw can take seconds; the waits end as soon as it shows.
+CHANGE_WAIT = 10.0
+
+
+def changed(node, path, before, limit=CHANGE_WAIT):
+    """The screen once it differs from `before` and has settled, or None if it didn't
+    change within `limit` seconds"""
+    end = time.time() + limit
+    while time.time() < end:
+        time.sleep(0.1)
+        if node.screendump(path)[2] != before:
+            return settled(node, path)
+    return None
+
+
+def turned(node, knob, out, name):
+    """One detent, seen to change the screen; turned once more only if nothing changed
+    within CHANGE_WAIT (a detent can be missed: gbagate polls the encoder's pins every
+    1 ms tick, and without -icount its task now and then runs late)"""
+    before = screen(node, os.path.join(out, name + "-before.ppm"))[2]
+    for _ in range(2):
+        turn(node, knob)
+        if changed(node, os.path.join(out, name + "-after.ppm"), before) is not None:
+            return True
+    return False
+
+
 def step(node, knob, detents, out):
     """Move the cursor one detent at a time, each seen to move it once the screen has
     settled (a detent can be missed; one seen late must not be turned again)."""
@@ -141,12 +169,7 @@ def touch_key(node, name, hold=0.15, layout=TOUCH):
 def changes_screen(node, button, out, name, act=press):
     before = screen(node, os.path.join(out, name + "-before.ppm"))
     act(node, button)
-    for _ in range(20):                         # A few frames at most
-        time.sleep(0.1)
-        after = screen(node, os.path.join(out, name + "-after.ppm"))
-        if after[2] != before[2]:
-            return True
-    return False
+    return changed(node, os.path.join(out, name + "-after.ppm"), before[2]) is not None
 
 
 def run(board, outdir):
@@ -172,7 +195,13 @@ def run(board, outdir):
     try:
         up = node.wait_for(r"tasks started for the %s image" % IMAGE[board], 60)
         check("every task starts", up is not None)
-        time.sleep(2)
+        # Then its shell, and its first screen settled. An input before that is lost, and
+        # the boot screen giving way to the menu would pass for what the input did: on a
+        # loaded runner the shell can come up seconds after the tasks, which failed the
+        # devkit's encoder checks once in CI (the "before" frame was the boot screen)
+        node.wait_for(r"shell started", CHANGE_WAIT)
+        time.sleep(1)
+        settled(node, os.path.join(work, "boot.ppm"), limit=CHANGE_WAIT)
         log = node.log()
         check("the card mounts", "card mounted" in log, (re.findall(r"no card mounted.*", log) or ["?"])[0])
         w, h, rgb = screen(node, os.path.join(work, "boot.ppm"))
@@ -181,24 +210,23 @@ def run(board, outdir):
             enc = "encoder on A=%d B=%d SW=%d" % (p["ENC_A"], p["ENC_B"], p["ENC_SW"])
             check("its encoder comes up (%s)" % enc[11:], enc in log,
                   (re.findall(r"buttons: .*", log) or ["no buttons line"])[0])
-            check("a turn of the encoder changes the screen", changes_screen(node, "knob", work, "turn", turn))
+            check("a turn of the encoder changes the screen", turned(node, "knob", work, "turn"))
             # The menu: Link ... GBA Memory, Settings, Diagnostics, wrapping; a detent
             # forward moves up. The turn above went from Link to Diagnostics.
+            # Each press waits for what it does to show, not a fixed pause: a screen that
+            # changed late would be counted as the next detent's
             ok = step(node, "knob", 1, work)                    # Settings
-            press(node, "btn_a")                                # The encoder's switch
-            time.sleep(0.8)
+            ok &= changes_screen(node, "btn_a", work, "settings")   # The encoder's switch
             ok &= step(node, "knob", -7, work)                  # theme ... wrap, input
-            press(node, "btn_a")                                # Edit
-            time.sleep(0.5)
+            ok &= changes_screen(node, "btn_a", work, "edit")   # Edit
             seen = node.count(r"input: 5-way")
             ok &= step(node, "knob", 1, work)                   # encoder -> 5-way + 5 (wraps)
-            applied = node.wait_for(r"input: 5-way", 3, after=seen)
+            applied = node.wait_for(r"input: 5-way", CHANGE_WAIT, after=seen)
             # The first change must be applied: gbagate before 0da7c4c left it to a
             # second one (pio/src/gate_app.c seeded applied_input after the edit).
             check("by the encoder, Settings > input to the five-way, applied at once",
                   ok and applied is not None, (re.findall(r"input: .*", node.log()) or ["?"])[-1])
-            press(node, "btn_a")                                # Done (A: the encoder's pin)
-            time.sleep(0.8)
+            changes_screen(node, "btn_a", work, "done")         # Done (A: the encoder's pin)
             check("and its switches work: B leaves Settings", changes_screen(node, "btn_b", work, "back"))
         elif board == "supermini":
             check("it finds its button expander", "on an expander at 0x21" in log,

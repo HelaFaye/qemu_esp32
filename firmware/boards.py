@@ -191,9 +191,13 @@ def _sd(cs, card, n=2):
             "-device", "ssi-sd,bus=spi2,cs=%d,id=sd,drive=card" % n] + link(cs, "sd", "ssi-gpio-cs", pull="up")
 
 
-def encoder(name, a, b):
-    """A rotary encoder on two pins (qom-set turn N: N detents)."""
-    return ["-device", "gpio-button,encoder=on,pin=%d,pin-b=%d,id=%s" % (a, b, name)]
+def encoder(name, a, b, edge_us=5000):
+    """A rotary encoder on two pins (qom-set turn N: N detents). Its edges come edge_us
+    apart: 5 ms (20 ms a detent, a deliberate turn) rather than the model's 2 ms, because
+    firmware that polls its pins (gbagate: every 1 ms tick) misses an edge when its task
+    runs late, and without -icount the host's jitter makes it late now and then."""
+    return ["-device", "gpio-button,encoder=on,pin=%d,pin-b=%d,id=%s,edge-us=%d"
+            % (a, b, name, edge_us)]
 
 
 def gbagate_devkit(card=None, input="encoder", pins=None, **_):

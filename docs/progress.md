@@ -94,6 +94,38 @@ check waits by the host's clock: 2 s after boot, then 2 s for the screen to chan
 turn. A slow runner can fall short of that in emulated time, so the check is load-sensitive.
 That is not shown to be the cause, and the check is not fixed here.
 
+**Followed up (2026-12-15).** Reproduced locally with the CI failure's three-check signature,
+under 12 busy loops on 4 cores. There are two ways to get it, and the CI log can't tell
+which one it was:
+
+- **The boot race.** The check turned the encoder before gbagate's shell was up. Its
+  "before" frame was the boot screen ("NO INTERFACE"), and the menu coming up passed for
+  the turn. Every later step was then one detent off: Diagnostics instead of Settings.
+- **A lost detent.** gbagate polls the encoder's pins every 1 ms tick; the model's edges
+  came 2 ms apart, and without `-icount` the input task sometimes runs late. Two edges then
+  fall between samples, and gbagate counts a glitch instead of a quarter step. The first
+  turn check had no retry; `step` already had one. This happened unloaded too: 2 of 3 runs
+  lost a detent, which `step`'s retry recovered.
+
+Fixed in `firmware/gbagate/boards_check.py` and `firmware/boards.py`:
+
+- The check waits for `shell started` and a settled screen before its first input.
+- The first turn is retried once, only if nothing changed within 10 s, so a slow detent is
+  never turned twice.
+- After each press it waits for the press's effect, not a fixed 0.5-0.8 s pause; all screen
+  waits allow 10 s and end as soon as the screen changes.
+- `encoder()` boards send edges 5 ms apart (20 ms a detent, a deliberate turn).
+
+Local runs of the devkit check:
+
+| Version | Unloaded | 4 busy loops | 12 busy loops |
+|---|---|---|---|
+| Before | 3 of 3 pass, about 18 s | 3 of 3 pass | 0 of 2 |
+| After | 3 of 3 pass, about 18 s | 3 of 3 pass, about 19 s | 1 of 2; the turn check passes in both |
+
+Tried and dropped: `-icount shift=2,sleep=on`. It doubled the run time and still failed at
+12 busy loops, there on button presses.
+
 ### Seams tied
 
 - **The two fading models.** The air hub's per-packet fading (radio/propagation.py) and the
