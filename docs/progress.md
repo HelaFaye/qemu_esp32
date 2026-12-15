@@ -143,6 +143,10 @@ Local runs of the devkit check:
 Tried and dropped: `-icount shift=2,sleep=on`. It doubled the run time and still failed at
 12 busy loops, there on button presses.
 
+CI on fceb0b0: [green](https://github.com/HelaFaye/qemu_esp32/actions/runs/49457026062).
+All three boards pass: devkit, supermini and carrier-touch. The full-boards step took 26 s,
+as before the change, so every image logs `shell started` and none waits out the 10 s.
+
 ### Seams tied
 
 - **The two fading models.** The air hub's per-packet fading (radio/propagation.py) and the
