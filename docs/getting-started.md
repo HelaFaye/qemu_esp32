@@ -23,7 +23,11 @@ esptool --chip esp32s3 merge-bin --pad-to-size 16MB -o flash.bin \
     0x0 bootloader.bin 0x8000 partitions.bin 0x10000 firmware.bin
 ```
 
-(`boot()` below pads a smaller image itself.) ESP-IDF, Arduino and PlatformIO builds all
+(`boot()` below pads a smaller image itself: to the board's own flash where it's fixed,
+as the SuperMini's 4 MB, else to what the image's bootloader header asks for, at least
+4 MB; `flash_size="16MB"` sets it. An image built for a bigger chip than its board has
+fails as it would on the board: `spi_flash: Detected size(4096k) smaller than the size
+in the binary image header(8192k)`.) ESP-IDF, Arduino and PlatformIO builds all
 work; the firmware needs no change.
 
 ## Run it on a board
@@ -90,11 +94,11 @@ node.qmp("qom-set", path="/machine/peripheral/ball_click", property="pressed", v
 
 ## The Python API (`firmware/boards.py`)
 
-`boot(board, flash, workdir, name="node", hci=None, usb=None, wifi=None, no_reboot=False, extra=(), **opts)` starts QEMU and
+`boot(board, flash, workdir, name="node", hci=None, usb=None, wifi=None, no_reboot=False, flash_size=None, extra=(), **opts)` starts QEMU and
 returns a `Node`. `board` is a name from `BOARDS` or `"kicad:<design>"`; `opts` go to the
 board (`card=`, `sd=`, `air=`); `uart1=`/`uart2=` put those UARTs on TCP ports, and `usb=` the USB serial (`node.uart("usb")`), `hci=`
 connects UART1 to a Bluetooth controller; `wifi=True` gives the S3 an access point (below);
-`no_reboot=True` makes a reset (a panic, the watchdog, `esp_restart()`) end QEMU, so a
+`flash_size=` the chip's size (above); `no_reboot=True` makes a reset (a panic, the watchdog, `esp_restart()`) end QEMU, so a
 test sees it at once instead of a second boot; `extra` adds QEMU arguments
 (`["-gdb", "tcp::1234"]`). gbagate's boards take `pins=`: its board.h, read with
 `gbagate_pins(src, board)`, which runs the C preprocessor over it.
@@ -110,7 +114,7 @@ Each node gets its own copy of the flash, so its NVS is its own.
 | `set_vdd(mv)`, `brownout(mv, s)`, `power_cut(s)` | The chip's supply ([stress testing](stress-testing.md)) |
 | `part_power(domain, on)` | Parts on their own supply |
 | `noise(name, ber=, nack=)`, `glitch(name, rate=, pulse=)` | Errors on board wires |
-| `stop()` | Ends QEMU |
+| `stop(timeout=10)` | Ends QEMU in order (SIGTERM: exit notifiers run, the logic analyzer's VCD is flushed), killed after `timeout` s |
 
 ## Wi-Fi
 
