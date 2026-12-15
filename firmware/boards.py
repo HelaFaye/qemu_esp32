@@ -298,6 +298,47 @@ def from_kicad(path, sd=None, **_):
     return b.machine, args
 
 
+# Boards whose flash is fixed by their module: an image built for a bigger chip fails on
+# them as it would on the real board (spi_flash: "Detected size ... smaller than the size
+# in the binary image header"). Others (a DevKitC: N8, N16, N32R8...) follow the image.
+BOARD_FLASH = {
+    "esp32s3-supermini": 4 << 20,              # ESP32-S3FH4R2
+}
+
+# The image sizes the esp32s3 machine takes (esp32s3_init_spi_flash: a w25x16, gd25q32,
+# gd25q64 or is25lp128)
+FLASH_SIZES = (2 << 20, 4 << 20, 8 << 20, 16 << 20)
+
+
+def image_flash_size(data):
+    """The flash size a merged image's bootloader header asks for, in bytes, or None. The
+    S3's bootloader is at 0: magic 0xE9, then byte 3's high nibble (0: 1 MB, 1: 2 MB,
+    2: 4 MB, 3: 8 MB, 4: 16 MB, ...)."""
+    if len(data) < 4 or data[0] != 0xE9:
+        return None
+    code = data[3] >> 4
+    return (1 << 20) << code if code <= 7 else None
+
+
+def flash_chip_size(data, size=None):
+    """The emulated chip's size for an image: size if given (bytes, or "8MB"), else what
+    its header asks for; at least 4 MB and the image's length."""
+    if isinstance(size, str):
+        m = re.fullmatch(r"(\d+)\s*MB", size.strip(), re.I)
+        if not m:
+            raise ValueError("flash_size %r: give bytes or e.g. '8MB'" % size)
+        size = int(m.group(1)) << 20
+    if size is None:
+        size = max(4 << 20, image_flash_size(data) or 0)
+        while size < len(data):
+            size *= 2
+    if size not in FLASH_SIZES:
+        raise ValueError("flash size %d: QEMU's flash is 2, 4, 8 or 16 MB" % size)
+    if len(data) > size:
+        raise ValueError("image is %d bytes, more than the %d MB flash" % (len(data), size >> 20))
+    return size
+
+
 BOARDS = {
     "esp32s3-devkitc": esp32s3_devkitc,
     "esp32s3-supermini": esp32s3_supermini,
@@ -473,11 +514,18 @@ class Node:
             self.qmp("qom-set", path=path, property="pulse", value=True)
         return self.qmp("qom-get", path=path, property="count")
 
-    def stop(self):
+    def stop(self, timeout=10):
+        """End QEMU in order: SIGTERM, so its exit notifiers run (the logic analyzer's
+        la-file is flushed and closed by one; a SIGKILL loses what's still buffered).
+        Killed only if it hasn't gone after timeout seconds."""
         self._qmp_close()
         if self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait()
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
 
 
 def _uart_arg(listen=None, connect=None):
@@ -507,7 +555,7 @@ def _wifi_args(wifi):
 
 
 def boot(board, flash, workdir, name="node", hci=None, uart1=None, uart2=None, usb=None,
-         wifi=None, no_reboot=False, extra=(), **opts):
+         wifi=None, no_reboot=False, flash_size=None, extra=(), **opts):
     """Boot flash (a merged image) on a board. UART0 goes to <workdir>/<name>.log, the
     USB serial (plugged in) to <name>-usb.log. UART1 and UART2: uart1=/uart2= a TCP port
     QEMU listens on, for a test to connect to (Node.uart(n)); or hci: a TCP port UART1
@@ -517,7 +565,9 @@ def boot(board, flash, workdir, name="node", hci=None, uart1=None, uart2=None, u
     Nagle and delayed ACKs. wifi: an access point for the S3's Wi-Fi (_wifi_args); its
     network is QEMU's user-mode one (DHCP; the host is 10.0.2.2). no_reboot: a reset
     (a panic's, the watchdog's, esp_restart()) ends QEMU instead, so a test that
-    expects none fails at once rather than watching the firmware boot again."""
+    expects none fails at once rather than watching the firmware boot again. flash_size:
+    the emulated chip's size (bytes, or "4MB"/"8MB"/"16MB"); by default the board's own
+    (BOARD_FLASH), else what the image's header asks for (flash_chip_size)."""
     if board.startswith("kicad:"):
         machine, devices = from_kicad(board[len("kicad:"):], **opts)
     else:
@@ -527,11 +577,10 @@ def boot(board, flash, workdir, name="node", hci=None, uart1=None, uart2=None, u
         if os.path.exists(old):
             os.remove(old)                     # A previous run's: wait_for would match it
     img = os.path.join(workdir, name + "-flash.bin")
-    with open(flash, "rb") as src, open(img, "wb") as dst:
+    with open(flash, "rb") as src:
         data = src.read()                      # Each node its own flash (NVS: its identity)
-        size = 4 << 20
-        while size < len(data):
-            size *= 2                          # QEMU wants the whole chip: 4, 8 or 16 MB
+    size = flash_chip_size(data, BOARD_FLASH.get(board) if flash_size is None else flash_size)
+    with open(img, "wb") as dst:
         dst.write(data + b"\xff" * (size - len(data)))
     args = [QEMU, "-machine", machine, "-display", "none", "-monitor", "none"] + _wifi_args(wifi) + [
             "-drive", "file=%s,if=mtd,format=raw" % img,

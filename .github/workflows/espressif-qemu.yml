@@ -2,9 +2,9 @@ name: Espressif QEMU patches
 
 on:
   push:
-    paths: ["patches/espressif-qemu/**", "radio/**", "faults/**", "kicad/**", "la/**", ".github/workflows/espressif-qemu.yml"]
+    paths: ["patches/espressif-qemu/**", "radio/**", "faults/**", "kicad/**", "la/**", "firmware/boards.py", "firmware/test_boards.py", ".github/workflows/espressif-qemu.yml"]
   pull_request:
-    paths: ["patches/espressif-qemu/**", "radio/**", "faults/**", "kicad/**", "la/**", ".github/workflows/espressif-qemu.yml"]
+    paths: ["patches/espressif-qemu/**", "radio/**", "faults/**", "kicad/**", "la/**", "firmware/boards.py", "firmware/test_boards.py", ".github/workflows/espressif-qemu.yml"]
   workflow_dispatch:
 
 jobs:
@@ -17,8 +17,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build libglib2.0-dev libpixman-1-dev libgcrypt20-dev \
             libslirp-dev python3-venv flex bison
-      - name: Host tools (radio hub, faults, kicad, logic analyzer)
-        run: python3 -m pip install -q pytest && python3 -m pytest -q radio/ faults/ kicad/ la/
+      - name: Host tools (radio hub, faults, kicad, logic analyzer, boards)
+        run: python3 -m pip install -q pytest && python3 -m pytest -q radio/ faults/ kicad/ la/ firmware/test_boards.py
       - name: Build
         run: patches/espressif-qemu/build.sh "$RUNNER_TEMP/esp-qemu"
       - name: QTests
