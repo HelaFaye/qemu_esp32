@@ -23,6 +23,31 @@ runs it as a test case in CI (`firmware/`), with qtests for the device models it
 | UDP under load: `endPacket(): could not send data: 12` at 100 rotation packets a second | To do: find what holds the transmit buffers (the Wi-Fi model's TX completion, or lwIP's pool) |
 | The LED's color, not only that frames reached the RMT | To do: a WS2812 on the RMT's pin, decoded to a color the check reads |
 
+## 2.5 Fan-array hub over I2SPI
+
+The fan-array hub uses the same I2SPI v3 selector plane as the SlimeVR sensor chain, but
+the selected target is a locally powered ESP32-S3 fan hub rather than a sensor behind a
+remote sensor-rail switch. The fan-hub selector's four-byte identity status uses bit 4
+for the live `SPI_TRANSACTION_READY` input and bit 5 for `SPI_READY_SUPPORTED`.
+
+| Item | State | Done when |
+|---|---|---|
+| I2SPI fan-hub selector READY model (patch 0031) | **Implemented; CI passed** | The I2SPI QEMU node has a per-node `ready` GPIO input and `fan-hubs=` property; identity reads expose bits 4/5 from the live pin; fan-hub nodes ignore remote sensor-power commands and remain selectable as locally powered targets. |
+| Selector readiness qtest | **Passed** | `esp32s3-i2spi-test/fan-hub-ready` checks default-low, live high/low transitions, status capability, reset behavior, power-command isolation and selection without `SET_SENSOR_POWER`. |
+| ESP32-S3 SPI-slave transport model | To do | Model one 64-byte queued transaction at a time, completion/READY transitions, request then separate response-poll exchange, malformed frames and bounded timeout behavior. |
+| Fan-hub application endpoint/lease model | To do | Exercise the V1 64-byte codec, endpoint operations, duplicate/stale sequence behavior, finite lease expiry and Core 0/Core 1 effect boundary in a fan-hub-specific qtest or firmware-in-QEMU test. |
+
+**Important limit:** patch 0031 tests the selector's GPIO/status representation. It does not
+model the ESP-IDF SPI-slave driver, queue ownership, the 64-byte request/response transaction,
+the portable endpoint or physical READY timing. The existing ICM-45686 device is only a
+stand-in SPI target for checking that a locally powered fan-hub selector can gate chip
+select; it is not a fan-hub endpoint.
+
+Patch-series source: `patches/espressif-qemu/0031-i2spi-fan-hub-ready-input-and-qtests.patch`.
+The authoritative device test remains `esp32s3-i2spi-test`, which now includes a dedicated
+fan-hub READY test. CI evidence and remaining boundaries are tracked in
+[`progress.md](progress.md).
+
 ## 3. ESP-SDR: the radio as a software-defined radio
 
 The ESP32's receiver can hand its raw ADC samples to the CPU through a debug "dump
@@ -91,6 +116,7 @@ An I/Q medium joins it:
 |---|---|---|
 | SDR-0 | The S3 dump engine's receive side, the bank it writes, tuning by the analog I2C master, a built-in scene (`-global driver=esp32s3.sdr,property=scene,value=...`: tones, noise, AM bursts) | **Done** (patch 0028): `esp32s3-sdr-test`; ESPARGOS esp-sdr's S3 firmware (3ab3b65, ESP-IDF 5.5) answers `SYNC`, `INFO` and `LIMITS?`, tunes to 2437, 2432 and 1900 MHz exactly, and its `CAP20`/`CAP16` show each tone at its offset and level at 80, 40 and 16 MS/s. Its check goes with gbagate's RF work (SDR-1), per [testing your own firmware](testing.md#testing-your-own-firmware). Left for later: manual gain (esp-sdr checks the front end's readback of a forced gain, not modelled), the CPU's loss of an owned bank |
 | SDR-1 | gbagate's RF-0/RF-1 chain on it | gbagate's `tools/rfu_capture.py` captures from the emulated esp-sdr over the emulated serial port, and `rfu_rf_analyze` recovers the bits of a synthetic AGB-015 burst at 80 and 40 MS/s, from 4 to 6 Mbit/s and 50 to 88% depth. This is gbagate's own synthetic test, run through the real firmware and the emulated radio instead of a pty |
+| SDR-1a | A channel on the scene's sources (fading, echoes), so gbagate's decoder is tested against a believable 2.4 GHz signal | **Done** (patch 0040, after circuitRF's channel models): `fade=rayleigh|rician` with a Doppler spread and up to four echoes per source; `esp32s3-sdr-test`. Next: SDR-1's rfu_rf_analyze run under fading and echoes, to find where its bit recovery breaks |
 | SDR-2 | The air hub's I/Q medium: two or more QEMUs, path loss, a host-side scene | Two esp-sdr QEMUs capture the same scripted burst; the closer one's is stronger by the link's loss |
 | SDR-3 | Transmit: `DUMP_DAC_TRIG_REG`, FE_FORCE_TXON, playback into the air (one pass and looped) | One QEMU plays a waveform (esp-sdr-zephyr's TX, or a minimal ESP-IDF app with the same register sequence) and another captures it: the waveform comes back at the tuned offset, delayed by the air's latency only |
 | SDR-4 | Continuous capture: circular mode, the write index, banks handed back and forth while it runs | esp-sdr's S3 continuous spectra and I/Q stream (USB Serial/JTAG), with the marker checks reporting no gaps at the emulated rate |
@@ -126,31 +152,34 @@ records pads in virtual time; PulseView opens its captures.
 |---|---|---|
 | GPIO out (OUT, W1TS/W1TC), open drain, pulls, external drives | Yes, at the write's virtual time | CPU timing: `-icount`, fitted (below) |
 | GP-SPI chip selects, LCD_CAM CS and D/C | Yes | |
-| GP-SPI SCLK, MOSI (MISO in) | No: bytes move at bus level | Edges from the clock divider and mode, per bit |
-| I2C SCL/SDA | No | Start, bits, ACK, stop at the configured SCL timing |
-| UART TX (RX in) | No | Bits at the baud divider |
-| LEDC | No | PWM from timer, divider, duty, fades |
-| RMT | No (decoded only) | Symbols' levels and durations on the channel's pin |
+| GP-SPI SCLK, MOSI (MISO in) | Yes (0038), while the analyzer records them: per bit at the SPI clock in the configured mode; CS until TRANS_DONE | MISO and quad lines; bytes still move on the bus at the start |
+| I2C SCL/SDA | Yes (0039), while the analyzer records them: start, bits, the device's ACKs and data, stop at the timing registers' cycles | Clock stretching by a device; the real board's numbers |
+| UART TX (RX in) | TX: yes (0035), at the dividers' bit time; TX_DONE waits for the last stop bit | RX from a pin; TX_IDLE_NUM's gap |
+| LEDC | Yes (0037): PWM from the timer's clock, divider and resolution, HPOINT, DUTY and its fraction; fades and their interrupts | Periods under 100 ns; the real board's numbers |
+| RMT | TX: yes (0036), each symbol's levels at the group and channel clocks' tick; idle level, TX_STOP | The carrier; RX from a pin |
 | Button and encoder inputs | Yes (edges 2 ms apart, settable) | |
 
 Each becomes waveform-accurate with a qtest that checks its edges in a VCD.
 
-### Validating against the real SuperMini (PulseView, 10 channels, 24 MHz)
+### Validating against the real SuperMini (PulseView, 10 channels, 12 MHz)
 
-At 24 MHz a sample is 41.7 ns: signals up to about 4 MHz are measurable; edge times are
+At 12 MHz (a cheap FX2 analyzer's top rate on 10 channels) a sample is 83 ns: signals up
+to about 2 MHz are measurable; edge times are
 known to one sample.
 
-1. **A test firmware** (`firmware/gpio-validate`, a minimal ESP-IDF app of this repo's,
-   like `wifi-start`): segments, each started by a sync pulse on D0 (GPIO1):
+1. **A test firmware** ([`firmware/gpio-validate`](../firmware/gpio-validate/README.md),
+   a minimal ESP-IDF app of this repo's, like `wifi-start`): segments, each started by a sync pulse on D0 (GPIO1):
    GPIO pulses timed by `esp_rom_delay_us` (1, 10, 100, 1000 us); a CPU-speed toggle
-   burst; GPIO interrupt latency (a jumper from an output to an input, the ISR toggling a
-   third pin); LEDC at 1 kHz/50 %, 10 kHz/25 %, 100 kHz; RMT WS2812 frames; UART1 TX at
+   burst; GPIO interrupt latency (an input-output pin reads its own output, no jumper; the
+   ISR copies it to another pin); LEDC at 1 kHz/50 %, 10 kHz/25 %, 100 kHz; RMT WS2812 frames; UART1 TX at
    115200 and 1 Mbaud; SPI mode 0 at 1 and 4 MHz (SCLK, MOSI, CS); I2C at 100 and 400 kHz
    with board pull-ups; a pin's pulls and open drain.
 2. **Channels**: D0 sync on GPIO1, D1-D9 on GPIO2-10 (the SuperMini's header pins; check
    your board's silkscreen). The same map in the emulator: `la-pins` 0x7fe.
-3. **Real capture**: flash the board, PulseView at 24 MHz, trigger on D0 rising, capture
-   the run, File > Save as `real.sr`.
+3. **Real capture**: flash the board, PulseView at 12 MHz for 2 s (an FX2 analyzer's top
+   rate on 10 channels; a pass a second, so one whole pass is always in it), File > Save as
+   `real.sr`. At 12 MHz the CPU burst and the 4 MHz SPI clock are under two samples:
+   `compare` marks them unresolved.
 4. **Emulated capture**: the same image in QEMU with the analyzer (and `-icount`), then
    `la.py sr ... --map GPIO1=D0,...`.
 5. **Compare**: `la.py compare real.sr emu.vcd --map D0=GPIO1,... --sync D0`; and sigrok's
@@ -166,5 +195,46 @@ known to one sample.
    The real captures are kept as reference data, and CI runs compare against them, so
    a correction stays corrected.
 
-Acceptance: peripheral-timed edges within one 24 MHz sample plus 50 ppm; delays within
+**The pins' analog side.** Edges a pull resistor makes are hundreds of ns slower than driven
+ones; the GPIO model records each pin's drive and pull (`la-drive`, 0041) and
+[`la/pinsim.py`](../la/README.md#the-pins-analog-side-pinsimpy) moves those edges to where the
+pin's RC network crosses the analyzer's threshold before comparing. Its board values
+(capacitance, threshold, pull resistance) are estimates until `fit`'s offsets on the
+pulled edges pin them down.
+
+Acceptance: peripheral-timed edges within one sample (83 ns at 12 MHz) plus 50 ppm; delays within
 1 %; decoded content identical.
+
+### Findings so far (emulated side)
+
+- **CCOUNT ran at 40 MHz** whatever the CPU clock: with `-icount 2`, every
+  `esp_rom_delay_us()` took 6 times its time at 240 MHz (1 ms took 6 ms, the 5 us sync
+  pulse 30 us). Patch 0032 sets the cores' clock from SYSCLK_CONF and CPU_PER_CONF; the
+  same capture now gives 1.19, 10.19, 100.19 and 1000.24 us (the 0.19 us is
+  `gpio_set_level()`'s call, to check against the real board) and a 5.19 us sync.
+- **Interrupt latency** (GPIO4 to the ISR's GPIO5): about 1 us with `-icount 2`.
+- **The toggle burst's** shortest edge is 12 ns (3 instructions at 4 ns); the real board's
+  GPIO writes go through the APB and will be slower: the first number `fit` should give.
+- **0032's PLL_FREQ_SEL was inverted** (the model's constants, 0 for 480 MHz): Arduino 3.3
+  read back an impossible 240 MHz on a 320 MHz PLL and aborted at boot. 0034 fixed it.
+- **UART1 TX** (segment 6) now reaches GPIO8: `55 55 48 69` at 115200 (8.68 us bits) and at
+  1 Mbaud (1.00 us), decoded from the emulated capture.
+- **RMT** (segment 5) now reaches GPIO7: the WS2812 frame decodes to `0x123456`, highs
+  400 and 800 ns, 1.3 us a bit. The model's tick had ignored the group clock divider: ESP-IDF's
+  10 MHz resolution ran 8 times fast (0036).
+- **LEDC** (segment 4) now reaches GPIO6: 10 kHz at 25 % (25/75 us), 100 kHz at 50 % (5/5 us)
+  and 1 kHz at 50 % (500/500 us). The 100 kHz part lasts about 730 us, not the 200 asked for:
+  the PWM runs on while the driver reconfigures for the next setting (to compare with the
+  board).
+- **SPI** (segment 7): CS on GPIO8 was a zero-width pulse; it now stays low for the
+  transaction (18 us at 1 MHz: 16 bits and a setup and hold cycle). SCLK (GPIO9) and MOSI
+  (GPIO10) carry `a5 3c` at 1 MHz and 4 MHz, mode 0.
+- **I2C** (segment 8): START, `a0` NACKed (no device at 0x50), STOP at 100 kHz (10 us a bit)
+  and 400 kHz (2.5 us) on GPIO9/GPIO10.
+- **Edges land on the `-icount` grid**: with `shift=2` virtual time moves in 4 ns
+  instruction steps, so a 125 ns half period comes out as 124/124/124/128 and the UART's
+  8680.6 ns bits as 8680/8681. Averages are exact; single edges are within 2^shift ns.
+- **Run with `-icount shift=N,sleep=off`** for waveforms. With the default `sleep=on`, idle
+  virtual time follows the host clock: a model's timer wakes tens of us late and its edges
+  come out late and bunched (UART bits 24 us apart instead of 8.68). `capture.py --icount`
+  passes `sleep=off`.

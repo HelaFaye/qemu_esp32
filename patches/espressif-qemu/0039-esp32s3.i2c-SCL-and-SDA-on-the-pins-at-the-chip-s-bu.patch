@@ -1,0 +1,637 @@
+From c067344bac67931dd44276fc025e1b9af656a9b8 Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
+Date: Tue, 8 Dec 2026 07:40:36 +0000
+Subject: [PATCH 39/39] esp32s3.i2c: SCL and SDA on the pins, at the chip's bus
+ timing
+
+A transaction's bytes still move on the I2C bus when TRANS_START runs
+the commands. Its timeline now follows the chip's timing registers, in
+cycles of the I2C clock (XTAL or RC_FAST over SCLK_DIV_NUM + 1): SCL low
+SCL_LOW_PERIOD + 1, high SCL_HIGH_PERIOD + SCL_WAIT_HIGH_PERIOD (as
+ESP-IDF's i2c_ll sets them, from its measurements), SDA changing
+SDA_HOLD + 1 after SCL falls, START with SCL_START_HOLD, a repeated
+START with SCL_RSTART_SETUP, STOP with SCL_STOP_SETUP and SCL_STOP_HOLD;
+END leaves SCL low, the bus held. The interrupts come at its end (they
+came after 9 SCL periods a byte, 2 a start or stop); an SCL period under
+1 us is still stretched to 1 us.
+
+SCL and SDA (I2CEXTn's signals 89/90, 91/92: open drain, idle released)
+and the device's side of SDA (its ACKs and the bytes it sends, on a new
+"sda-dev" line) are drawn on that timeline while the logic analyzer
+records a pin they reach; otherwise the lines take their final levels at
+the end. The GPIO gains "sig-low": a device on the bus a signal drives
+holds that signal's pins low while it is 1, an open-drain line's wired
+AND.
+
+esp32s3-i2c-test: pins, from the analyzer's VCD with a TMP105 on the
+bus: S 90A 00A S 91A 1fA 00N P, SCL low 5000 ns and high 4975 ns, the
+first START's hold.
+---
+ hw/gpio/esp32s3_gpio.c         |  14 +++
+ hw/i2c/esp32s3_i2c.c           | 219 +++++++++++++++++++++++++++++++--
+ hw/xtensa/esp32s3.c            |  13 ++
+ include/hw/gpio/esp32s3_gpio.h |   5 +
+ include/hw/i2c/esp32s3_i2c.h   |  18 +++
+ tests/qtest/esp32s3-i2c-test.c | 131 ++++++++++++++++++++
+ 6 files changed, 388 insertions(+), 12 deletions(-)
+
+diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
+index 1d12803..c5e4fc9 100644
+--- a/hw/gpio/esp32s3_gpio.c
++++ b/hw/gpio/esp32s3_gpio.c
+@@ -163,6 +163,11 @@ static int pin_output_value(ESP32S3GPIOState *s, int n)
+ static int pin_level(ESP32S3GPIOState *s, int n)
+ {
+     bool open_drain = s->pin[n] & PIN_PAD_DRIVER;
++    const int io = iomux_signal(s, n);
++    const int sig = io >= 0 ? io : (int)OUT_SEL(s->func_out_sel[n]);
++    if (sig < ESP32S3_GPIO_SIGNALS && s->sig_low[sig] && pin_output_enabled(s, n)) {
++        return 0;       /* A device on the bus holds the line low */
++    }
+     if (pin_output_enabled(s, n)) {
+         int v = pin_output_value(s, n);
+         if (!open_drain || v == 0) {
+@@ -537,6 +542,14 @@ bool esp32s3_gpio_signal_recorded(ESP32S3GPIOState *s, int sig)
+     return false;
+ }
+ 
++/* A bus device pulling a signal's pins low (an open-drain line's wired AND) */
++static void esp32s3_gpio_sig_low(void *opaque, int sig, int level)
++{
++    ESP32S3GPIOState *s = ESP32S3_GPIO(opaque);
++    s->sig_low[sig] = level ? 1 : 0;
++    update_pins(s);
++}
++
+ /* A peripheral's output signal (index: the signal number in FUNC_OUT_SEL_CFG) */
+ static void esp32s3_gpio_sig_out(void *opaque, int sig, int level)
+ {
+@@ -576,6 +589,7 @@ static void esp32s3_gpio_init(Object *obj)
+     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_pin_in, ESP32S3_GPIO_PIN_IN, PINS);
+     qdev_init_gpio_out_named(DEVICE(s), s->pin_out, ESP32S3_GPIO_PIN_OUT, PINS);
+     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_out, ESP32S3_GPIO_SIG_OUT, ESP32S3_GPIO_SIGNALS);
++    qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_low, ESP32S3_GPIO_SIG_LOW, ESP32S3_GPIO_SIGNALS);
+     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_pin_pull, ESP32S3_GPIO_PIN_PULL, PINS);
+ 
+     s->la_pins = PIN_MASK;
+diff --git a/hw/i2c/esp32s3_i2c.c b/hw/i2c/esp32s3_i2c.c
+index dd7a948..c82581b 100644
+--- a/hw/i2c/esp32s3_i2c.c
++++ b/hw/i2c/esp32s3_i2c.c
+@@ -8,6 +8,18 @@
+  * bus held: END_DETECT; the next TRANS_START goes on from COMD0). A missing ACK where
+  * ACK_CHECK is on raises NACK and ends the transfer. Interrupts come when the bytes would
+  * have taken on the wire at the configured SCL timing.
++ *
++ * The pins: the transaction's bytes move on the bus when TRANS_START runs the commands;
++ * its timeline follows the chip's timing registers in units of the I2C clock (XTAL or
++ * RC_FAST over SCLK_DIV_NUM + 1): SCL low SCL_LOW_PERIOD + 1 and high SCL_HIGH_PERIOD +
++ * SCL_WAIT_HIGH_PERIOD (as ESP-IDF's measurement-based i2c_ll sets them), SDA changing
++ * SDA_HOLD + 1 after SCL falls, START with SCL_START_HOLD, repeated START with
++ * SCL_RSTART_SETUP, STOP with SCL_STOP_SETUP and SCL_STOP_HOLD. SCL and SDA (I2CEXTn's
++ * signals 89/90 and 91/92, open drain) and a device's ACK and data on SDA ("sda-dev", to
++ * the GPIO matrix's sig-low) are drawn on that timeline while the logic analyzer records
++ * a pin they reach; otherwise the lines take their final levels at its end. END leaves
++ * SCL low, the bus held. Interrupts come at the timeline's end; an SCL period under 1 us
++ * is stretched to 1 us.
+  * Register layout: ESP-IDF's soc/esp32s3/register/soc/i2c_struct.h and hal/i2c_ll.h.
+  *
+  *   -device tmp105,bus=i2c0,address=0x48
+@@ -26,6 +38,7 @@
+ #include "hw/sysbus.h"
+ #include "hw/i2c/i2c.h"
+ #include "hw/i2c/esp32s3_i2c.h"
++#include "hw/gpio/esp32s3_gpio.h"
+ 
+ #define A_SCL_LOW       0x00
+ #define A_CTR           0x04
+@@ -146,18 +159,177 @@ static uint8_t rx_pop(ESP32S3I2CState *s)
+     return b;
+ }
+ 
+-/* One SCL period: the clock source / (div + 1), low + high (+ wait) cycles */
+-static uint64_t scl_period_ns(ESP32S3I2CState *s)
++/* ---- the bus's timeline and the pins ---------------------------------------------- */
++
++#define A_SDA_HOLD          0x30
++#define A_SCL_START_HOLD    0x40
++#define A_SCL_RSTART_SETUP  0x44
++#define A_SCL_STOP_HOLD     0x48
++#define A_SCL_STOP_SETUP    0x4C
++#define RC_FAST_HZ          17500000.0
++
++enum { LINE_SCL, LINE_SDA, LINE_DEV };
++
++typedef struct {
++    ESP32S3I2CState *s;
++    double t;                   /* virtual ns */
++    double cyc;                 /* one I2C clock cycle, ns (stretched to a 1 us period) */
++    uint32_t low, high, hold, start_hold, rstart_setup, stop_hold, stop_setup;
++    bool draw;
++    bool scl, sda, dev;
++} Timeline;
++
++static uint32_t reg9(ESP32S3I2CState *s, hwaddr a)
++{
++    return (s->regs[a / 4] & 0x1FF) + 1;
++}
++
++static void timeline_init(ESP32S3I2CState *s, Timeline *w, bool draw)
++{
++    const double src = (s->clk_conf & BIT(20)) ? RC_FAST_HZ : (double)XTAL_HZ;
++    w->s = s;
++    w->t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    w->cyc = 1e9 * ((s->clk_conf & 0xFF) + 1) / src;
++    w->low = (s->scl_low & 0x1FF) + 1;
++    w->high = MAX((s->scl_high & 0x1FF) + ((s->scl_high >> 9) & 0x7F), 1);
++    w->hold = MIN(reg9(s, A_SDA_HOLD), w->low);
++    w->start_hold = reg9(s, A_SCL_START_HOLD);
++    w->rstart_setup = reg9(s, A_SCL_RSTART_SETUP);
++    w->stop_hold = reg9(s, A_SCL_STOP_HOLD);
++    w->stop_setup = reg9(s, A_SCL_STOP_SETUP);
++    const double period = (w->low + w->high) * w->cyc;
++    if (period < 1000) {
++        w->cyc *= 1000 / period;            /* No faster than 1 MHz */
++    }
++    w->draw = draw;
++    w->scl = s->scl;
++    w->sda = s->sda;
++    w->dev = s->dev;
++}
++
++static void line(Timeline *w, int which, bool level)
++{
++    bool *cur = which == LINE_SCL ? &w->scl : which == LINE_SDA ? &w->sda : &w->dev;
++    if (*cur == level) {
++        return;
++    }
++    *cur = level;
++    if (w->draw) {
++        ESP32S3I2CEdge e = { .t = (int64_t)(w->t + 0.5), .line = which, .level = level };
++        g_array_append_val(w->s->wire, e);
++    }
++}
++
++static void tl_wait(Timeline *w, uint32_t cycles)
++{
++    w->t += cycles * w->cyc;
++}
++
++/* START, or a repeated START with SCL low */
++static void tl_start(Timeline *w)
++{
++    if (!w->scl) {
++        tl_wait(w, w->hold);
++        line(w, LINE_SDA, 1);
++        line(w, LINE_DEV, 0);
++        tl_wait(w, w->low - w->hold);
++        line(w, LINE_SCL, 1);
++        tl_wait(w, w->rstart_setup);
++    }
++    line(w, LINE_SDA, 0);
++    tl_wait(w, w->start_hold);
++    line(w, LINE_SCL, 0);
++}
++
++/* One bit from SCL's fall: SDA (the master's, and a device holding it low), SCL high */
++static void tl_bit(Timeline *w, bool master, bool dev_low)
++{
++    tl_wait(w, w->hold);
++    line(w, LINE_SDA, master);
++    line(w, LINE_DEV, dev_low);
++    tl_wait(w, w->low - w->hold);
++    line(w, LINE_SCL, 1);
++    tl_wait(w, w->high);
++    line(w, LINE_SCL, 0);
++}
++
++/* A byte the master writes, and the device's ACK */
++static void tl_write(Timeline *w, uint8_t b, bool acked)
++{
++    for (int k = 7; k >= 0; k--) {
++        tl_bit(w, (b >> k) & 1, false);
++    }
++    tl_bit(w, 1, acked);
++}
++
++/* A byte the device sends, and the master's ACK (0) or NACK (1) */
++static void tl_read(Timeline *w, uint8_t b, bool nack)
++{
++    for (int k = 7; k >= 0; k--) {
++        tl_bit(w, 1, !((b >> k) & 1));
++    }
++    tl_bit(w, nack, false);
++}
++
++static void tl_stop(Timeline *w)
+ {
+-    uint64_t div = (s->clk_conf & 0xFF) + 1;
+-    uint64_t cycles = (s->scl_low & 0x1FF) + 1 + (s->scl_high & 0x1FF) + 1 + ((s->scl_high >> 9) & 0x7F);
+-    uint64_t ns = muldiv64(cycles * div, NANOSECONDS_PER_SECOND, XTAL_HZ);
+-    return MAX(ns, 1000);       /* No faster than 1 MHz */
++    tl_wait(w, w->hold);
++    line(w, LINE_SDA, 0);
++    line(w, LINE_DEV, 0);
++    tl_wait(w, w->low - w->hold);
++    line(w, LINE_SCL, 1);
++    tl_wait(w, w->stop_setup);
++    line(w, LINE_SDA, 1);
++    tl_wait(w, w->stop_hold);
++}
++
++static void wire_set(ESP32S3I2CState *s, int which, bool level)
++{
++    qemu_set_irq(which == LINE_SCL ? s->scl_out : which == LINE_SDA ? s->sda_out : s->sda_dev,
++                 level);
++}
++
++static void wire_run(void *opaque)
++{
++    ESP32S3I2CState *s = ESP32S3_I2C(opaque);
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    while (s->wire_rd < s->wire->len) {
++        const ESP32S3I2CEdge *e = &g_array_index(s->wire, ESP32S3I2CEdge, s->wire_rd);
++        if (e->t > now) {
++            timer_mod(s->wire_timer, e->t);
++            return;
++        }
++        wire_set(s, e->line, e->level);
++        s->wire_rd++;
++    }
++    g_array_set_size(s->wire, 0);
++    s->wire_rd = 0;
++}
++
++/* Lines left as they were drawn: put them in the timeline's final state */
++static void wire_settle(ESP32S3I2CState *s)
++{
++    timer_del(s->wire_timer);
++    g_array_set_size(s->wire, 0);
++    s->wire_rd = 0;
++    wire_set(s, LINE_SCL, s->scl);
++    wire_set(s, LINE_SDA, s->sda);
++    wire_set(s, LINE_DEV, s->dev);
++}
++
++static bool wire_recorded(ESP32S3I2CState *s)
++{
++    const int scl = s->port ? 91 : 89, sda = s->port ? 92 : 90;
++    return s->gpio && (esp32s3_gpio_signal_recorded(s->gpio, scl) ||
++                       esp32s3_gpio_signal_recorded(s->gpio, sda));
+ }
+ 
+ static void finish(void *opaque)
+ {
+     ESP32S3I2CState *s = ESP32S3_I2C(opaque);
++    if (s->wire_rd >= s->wire->len) {
++        wire_settle(s);             /* not drawn, or drawn to the end: the final levels */
++    }
+     s->int_raw |= s->pending_int;
+     s->pending_int = 0;
+     s->running = false;
+@@ -166,8 +338,11 @@ static void finish(void *opaque)
+ 
+ static void run_commands(ESP32S3I2CState *s)
+ {
+-    uint64_t bits = 0;
+     uint32_t ints = INT_TRANS_START;
++    Timeline w;
++
++    wire_settle(s);
++    timeline_init(s, &w, wire_recorded(s));
+ 
+     for (; s->next_cmd < ESP32S3_I2C_CMDS; s->next_cmd++) {
+         uint32_t c = s->comd[s->next_cmd];
+@@ -176,7 +351,7 @@ static void run_commands(ESP32S3I2CState *s)
+         switch (CMD_OP(c)) {
+         case OP_RSTART:
+             s->want_address = true;
+-            bits += 2;
++            tl_start(&w);
+             break;
+         case OP_WRITE:
+             for (int i = 0; i < n; i++) {
+@@ -199,7 +374,7 @@ static void run_commands(ESP32S3I2CState *s)
+                 } else {
+                     nack = 1;           /* Nobody is listening */
+                 }
+-                bits += 9;
++                tl_write(&w, b, !nack);
+                 ints |= INT_BYTE_DONE;
+                 s->last_ack = nack;
+                 if (CMD_ACK_CHECK(c) && nack != CMD_ACK_EXP(c)) {
+@@ -211,11 +386,11 @@ static void run_commands(ESP32S3I2CState *s)
+         case OP_READ:
+             for (int i = 0; i < n; i++) {
+                 uint8_t b = s->in_transfer && s->reading ? i2c_recv(s->bus) : 0xFF;
++                tl_read(&w, b, CMD_ACK_VAL(c));
+                 if (s->ctr & CTR_RX_LSB_FIRST) {
+                     b = bitrev8(b);
+                 }
+                 rx_push(s, b);
+-                bits += 9;
+                 ints |= INT_BYTE_DONE;
+             }
+             if (CMD_ACK_VAL(c) && s->in_transfer) {
+@@ -229,7 +404,7 @@ static void run_commands(ESP32S3I2CState *s)
+             }
+             s->comd[s->next_cmd] |= CMD_DONE;
+             s->next_cmd = 0;
+-            bits += 2;
++            tl_stop(&w);
+             ints |= INT_TRANS_COMPLETE;
+             goto done;
+         case OP_END:
+@@ -252,6 +427,7 @@ stop:
+         i2c_end_transfer(s->bus);
+         s->in_transfer = false;
+     }
++    tl_stop(&w);
+     s->comd[s->next_cmd] |= CMD_DONE;
+     s->next_cmd = 0;
+     ints |= INT_TRANS_COMPLETE;
+@@ -259,7 +435,14 @@ stop:
+ done:
+     s->pending_int = ints;
+     s->running = true;
+-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(bits, 1) * scl_period_ns(s));
++    s->scl = w.scl;
++    s->sda = w.sda;
++    s->dev = w.dev;
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    timer_mod(s->timer, MAX((int64_t)(w.t + 0.5), now + 1));
++    if (s->wire->len) {
++        wire_run(s);
++    }
+ }
+ 
+ static uint64_t esp32s3_i2c_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -322,6 +505,9 @@ static void esp32s3_i2c_write(void *opaque, hwaddr addr, uint64_t value, unsigne
+             }
+             s->in_transfer = s->running = false;
+             s->next_cmd = 0;
++            s->scl = s->sda = true;     /* the bus released */
++            s->dev = false;
++            wire_settle(s);
+         }
+         if ((value & CTR_TRANS_START) && (value & CTR_MS_MODE)) {
+             run_commands(s);
+@@ -387,6 +573,9 @@ static void esp32s3_i2c_reset_hold(Object *obj, ResetType type)
+     s->next_cmd = 0;
+     s->in_transfer = s->running = s->want_address = false;
+     s->last_ack = 0;
++    s->scl = s->sda = true;     /* released: the pull-ups hold them high */
++    s->dev = false;
++    wire_settle(s);
+     update_irq(s);
+ }
+ 
+@@ -406,6 +595,12 @@ static void esp32s3_i2c_init(Object *obj)
+     sysbus_init_mmio(sbd, &s->iomem);
+     sysbus_init_irq(sbd, &s->irq);
+     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, finish, s);
++    s->wire_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, wire_run, s);
++    s->wire = g_array_new(false, false, sizeof(ESP32S3I2CEdge));
++    s->scl = s->sda = true;
++    qdev_init_gpio_out_named(DEVICE(obj), &s->scl_out, ESP32S3_I2C_SCL_OUT, 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->sda_out, ESP32S3_I2C_SDA_OUT, 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->sda_dev, ESP32S3_I2C_SDA_DEV, 1);
+ }
+ 
+ static Property esp32s3_i2c_properties[] = {
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index 3e30d02..d16faaa 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -1167,6 +1167,19 @@ static void esp32s3_machine_init(MachineState *machine)
+                                                 sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->i2c[i]), 0), 0);
+             sysbus_connect_irq(SYS_BUS_DEVICE(&ss->i2c[i]), 0,
+                                qdev_get_gpio_in(intmatrix_dev, ETS_I2C_EXT0_INTR_SOURCE + i));
++            /* SCL and SDA: I2CEXTn's signals (89/90, 91/92); a device's ACK and data
++             * hold SDA's pins low (sig-low). Released lines idle high. */
++            const int scl = 89 + 2 * i, sda = 90 + 2 * i;
++            DeviceState *g = DEVICE(&ss->gpio);
++            ss->i2c[i].gpio = &ss->gpio;
++            qdev_connect_gpio_out_named(DEVICE(&ss->i2c[i]), ESP32S3_I2C_SCL_OUT, 0,
++                                        qdev_get_gpio_in_named(g, ESP32S3_GPIO_SIG_OUT, scl));
++            qdev_connect_gpio_out_named(DEVICE(&ss->i2c[i]), ESP32S3_I2C_SDA_OUT, 0,
++                                        qdev_get_gpio_in_named(g, ESP32S3_GPIO_SIG_OUT, sda));
++            qdev_connect_gpio_out_named(DEVICE(&ss->i2c[i]), ESP32S3_I2C_SDA_DEV, 0,
++                                        qdev_get_gpio_in_named(g, ESP32S3_GPIO_SIG_LOW, sda));
++            qemu_set_irq(qdev_get_gpio_in_named(g, ESP32S3_GPIO_SIG_OUT, scl), 1);
++            qemu_set_irq(qdev_get_gpio_in_named(g, ESP32S3_GPIO_SIG_OUT, sda), 1);
+         }
+     }
+ 
+diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
+index 1e26743..7016108 100644
+--- a/include/hw/gpio/esp32s3_gpio.h
++++ b/include/hw/gpio/esp32s3_gpio.h
+@@ -9,6 +9,9 @@
+  *                       (FUNC_OUT_SEL_CFG) or, for a pin's own functions, the IO_MUX
+  *   "pin-pull" [49] in: a resistor on the board: 1 pulls the pin up, 0 down, any other
+  *                       value removes it. The chip's own pulls (IO_MUX) come first.
++ *   "sig-low" [256] in: a device on the bus that output signal n drives pulls that
++ *                       signal's pins low while 1 (an open-drain line's wired AND: an
++ *                       I2C slave's ACK and data on SDA)
+  * More than one device can follow a pin: esp32s3_gpio_add_listener().
+  *
+  * Copyright (c) 2023 Espressif Systems (Shanghai) Co. Ltd.
+@@ -37,6 +40,7 @@
+ #define ESP32S3_GPIO_PIN_IN   "pin-in"
+ #define ESP32S3_GPIO_PIN_OUT  "pin-out"
+ #define ESP32S3_GPIO_SIG_OUT  "sig-out"
++#define ESP32S3_GPIO_SIG_LOW  "sig-low"
+ #define ESP32S3_GPIO_PIN_PULL "pin-pull"
+ 
+ typedef struct ESP32S3GPIOState {
+@@ -59,6 +63,7 @@ typedef struct ESP32S3GPIOState {
+     uint64_t board_pull_level;                  /* ...and which way it pulls */
+     GPtrArray *listeners[ESP32S3_GPIO_PINS];    /* More qemu_irqs following each pin */
+     uint8_t sig_out[ESP32S3_GPIO_SIGNALS];      /* Peripheral output signals */
++    uint8_t sig_low[ESP32S3_GPIO_SIGNALS];      /* Bus devices pulling a signal's pins low */
+     uint32_t pin[ESP32S3_GPIO_PINS];            /* PINn: interrupt type and enable, driver */
+     uint32_t func_out_sel[ESP32S3_GPIO_PINS];
+     uint32_t func_in_sel[ESP32S3_GPIO_SIGNALS];
+diff --git a/include/hw/i2c/esp32s3_i2c.h b/include/hw/i2c/esp32s3_i2c.h
+index b070e05..9821108 100644
+--- a/include/hw/i2c/esp32s3_i2c.h
++++ b/include/hw/i2c/esp32s3_i2c.h
+@@ -16,6 +16,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(ESP32S3I2CState, ESP32S3_I2C)
+ 
+ #define ESP32S3_I2C_REGS        0x200
+ #define ESP32S3_I2C_FIFO_LEN    32
++#define ESP32S3_I2C_SCL_OUT     "scl"
++#define ESP32S3_I2C_SDA_OUT     "sda"
++#define ESP32S3_I2C_SDA_DEV     "sda-dev"
+ #define ESP32S3_I2C_CMDS        8
+ 
+ struct ESP32S3I2CState {
+@@ -36,4 +39,19 @@ struct ESP32S3I2CState {
+     uint32_t next_cmd;
+     bool in_transfer, reading, running, want_address;
+     int last_ack;               /* SR.RESP_REC: the last ACK level seen */
++
++    /* The pins: SCL and SDA (the master's, open drain) and SDA held low by a device on
++     * the bus; drawn while the logic analyzer records a pin they reach */
++    struct ESP32S3GPIOState *gpio;
++    qemu_irq scl_out, sda_out, sda_dev;
++    QEMUTimer *wire_timer;
++    GArray *wire;               /* ESP32S3I2CEdge, in time order */
++    uint32_t wire_rd;
++    bool scl, sda, dev;         /* the lines at the end of what's queued */
+ };
++
++typedef struct ESP32S3I2CEdge {
++    int64_t t;
++    uint8_t line;               /* 0 SCL, 1 SDA, 2 device on SDA */
++    uint8_t level;
++} ESP32S3I2CEdge;
+diff --git a/tests/qtest/esp32s3-i2c-test.c b/tests/qtest/esp32s3-i2c-test.c
+index 1e301c4..476c90a 100644
+--- a/tests/qtest/esp32s3-i2c-test.c
++++ b/tests/qtest/esp32s3-i2c-test.c
+@@ -145,9 +145,140 @@ static void test_eeprom_long_write(void)
+     qtest_quit(qts);
+ }
+ 
++/*
++ * The pins, from the logic analyzer's VCD (SCL on GPIO4, SDA on GPIO5, open drain with
++ * pull-ups): START, the address and pointer written and ACKed by the TMP105, a repeated
++ * START, its two bytes on SDA (the master ACKs the first, NACKs the last), STOP; SCL
++ * low 200 and high 199 cycles of 25 ns, SDA changing 50 cycles after SCL falls
++ */
++#define SCL_PIN         4
++#define SDA_PIN         5
++#define GPIO_PIN(n)     (0x60004000 + 0x74 + 4 * (n))
++#define GPIO_OUT_SEL(n) (0x60004000 + 0x554 + 4 * (n))
++#define IO_MUX(n)       (0x60009004 + 4 * (n))
++#define I2C_SDA_HOLD    (I2C0 + 0x30)
++#define I2C_START_HOLD  (I2C0 + 0x40)
++#define I2C_RSTART_SETUP (I2C0 + 0x44)
++#define I2C_STOP_HOLD   (I2C0 + 0x48)
++#define I2C_STOP_SETUP  (I2C0 + 0x4C)
++
++typedef struct {
++    int64_t t;
++    int pin, level;
++} Change;
++
++static int vcd_changes(const char *vcd, int64_t t0, Change *c, int max)
++{
++    const char *p = strstr(vcd, "$enddefinitions");
++    int64_t now = 0;
++    int n = 0;
++    g_assert(p);
++    for (p = strchr(p, '\n'); p && *p; p = strchr(p + 1, '\n')) {
++        if (p[1] == '#') {
++            now = g_ascii_strtoll(p + 2, NULL, 10);
++        } else if ((p[1] == '0' || p[1] == '1') && now >= t0 && n < max) {
++            c[n++] = (Change){ now - t0, p[2] - '!', p[1] - '0' };
++        }
++    }
++    return n;
++}
++
++static void test_pins(void)
++{
++    g_autofree char *path = NULL;
++    int fd = g_file_open_tmp("esp32s3-i2c-XXXXXX.vcd", &path, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    QTestState *qts = qtest_initf("-machine esp32s3 "
++                                  "-device tmp105,bus=i2c0,address=0x48,id=temp "
++                                  "-global driver=esp32s3.gpio,property=la-file,value=%s "
++                                  "-global driver=esp32s3.gpio,property=la-pins,value=%u",
++                                  path, (unsigned)(BIT(SCL_PIN) | BIT(SDA_PIN)));
++    for (int pin = SCL_PIN; pin <= SDA_PIN; pin++) {
++        qtest_writel(qts, GPIO_OUT_SEL(pin), pin == SCL_PIN ? 89 : 90);
++        qtest_writel(qts, GPIO_PIN(pin), BIT(2));                    /* open drain */
++        qtest_writel(qts, IO_MUX(pin), BIT(9) | BIT(8) | (2 << 10)); /* input, pull-up */
++    }
++    qobject_unref(qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': {'path': "
++                                 "'/machine/peripheral/temp', 'property': 'temperature', "
++                                 "'value': 31250}}"));
++    qtest_writel(qts, I2C_CLK_CONF, BIT(21));
++    qtest_writel(qts, I2C_SCL_LOW, 199);
++    qtest_writel(qts, I2C_SCL_HIGH, 199);
++    qtest_writel(qts, I2C_SDA_HOLD, 49);
++    qtest_writel(qts, I2C_START_HOLD, 199);
++    qtest_writel(qts, I2C_RSTART_SETUP, 199);
++    qtest_writel(qts, I2C_STOP_HOLD, 199);
++    qtest_writel(qts, I2C_STOP_SETUP, 199);
++    qtest_writel(qts, I2C_CTR, CTR_MS_MODE | CTR_CONF_UPGATE);
++    qtest_writel(qts, I2C_DATA, TMP105 << 1);
++    qtest_writel(qts, I2C_DATA, 0x00);
++    qtest_writel(qts, I2C_DATA, TMP105 << 1 | 1);
++    const uint32_t cmds[] = { RSTART, WRITE(2), RSTART, WRITE(1), READ(1, 0), READ(1, 1), STOP };
++    for (int i = 0; i < 7; i++) {
++        qtest_writel(qts, I2C_COMD(i), cmds[i]);
++    }
++    int64_t t0 = qtest_clock_step(qts, 1000);
++    qtest_writel(qts, I2C_CTR, CTR_MS_MODE | CTR_TRANS_START);
++    qtest_clock_step(qts, 2 * 1000 * 1000);
++    g_assert_cmphex(qtest_readl(qts, I2C_INT_RAW) & INT_TRANS_COMPLETE, ==, INT_TRANS_COMPLETE);
++    qtest_quit(qts);
++
++    g_autofree char *vcd = NULL;
++    g_assert(g_file_get_contents(path, &vcd, NULL, NULL));
++    unlink(path);
++    static Change c[512];
++    int n = vcd_changes(vcd, t0, c, 512);
++
++    /* Decode: START/STOP are SDA changes with SCL high; bits are SDA at SCL's rise */
++    int scl = 1, sda = 1, bits = 0, byte = 0, k = 0;
++    int64_t last_rise = -1, high_ns = -1, low_ns = -1, last_fall = -1;
++    char got[128] = "";
++    for (int i = 0; i < n; i++) {
++        if (c[i].pin == SDA_PIN) {
++            if (scl) {
++                strcat(got, c[i].level ? "P " : "S ");
++                bits = byte = 0;
++            }
++            sda = c[i].level;
++        } else {
++            if (c[i].level && !scl) {
++                if (last_fall >= 0) {
++                    low_ns = c[i].t - last_fall;
++                }
++                last_rise = c[i].t;
++                if (bits < 8) {
++                    byte = byte << 1 | sda;
++                    bits++;
++                } else {
++                    char b[8];
++                    snprintf(b, sizeof(b), "%02x%c ", byte, sda ? 'N' : 'A');
++                    strcat(got, b);
++                    bits = byte = 0;
++                    k++;
++                }
++            } else if (!c[i].level && scl) {
++                high_ns = c[i].t - last_rise;
++                last_fall = c[i].t;
++            }
++            scl = c[i].level;
++        }
++    }
++    g_assert_cmpstr(got, ==, "S 90A 00A S 91A 1fA 00N P ");
++    g_assert_cmpint(k, ==, 5);
++    g_assert_cmpint(low_ns, ==, 200 * 25);
++    g_assert_cmpint(high_ns, ==, 199 * 25);
++    /* The first START: SDA falls at once, SCL START_HOLD (200 cycles) later */
++    g_assert_cmpint(c[0].pin, ==, SDA_PIN);
++    g_assert_cmpint(c[0].t, ==, 0);
++    g_assert_cmpint(c[1].pin, ==, SCL_PIN);
++    g_assert_cmpint(c[1].t, ==, 200 * 25);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/esp32s3/i2c/pins", test_pins);
+     qtest_add_func("/esp32s3/i2c/tmp105", test_tmp105);
+     qtest_add_func("/esp32s3/i2c/nack", test_nack);
+     qtest_add_func("/esp32s3/i2c/eeprom_long_write", test_eeprom_long_write);
+-- 
+2.43.0
+

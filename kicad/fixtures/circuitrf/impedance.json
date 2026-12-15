@@ -1,0 +1,88 @@
+{
+  "circuitrf": {
+    "version": "1.10.4",
+    "verb": "impedance"
+  },
+  "input": {
+    "path": "cells/stackup-present"
+  },
+  "status": "failed",
+  "exitCode": 1,
+  "outputs": [],
+  "diagnostics": [],
+  "result": {
+    "impedance": {
+      "title": "stackup-present",
+      "technology": "stackup-present",
+      "targetOhms": 50,
+      "tolerancePercent": 10,
+      "warningPercent": 20,
+      "scope": "Every trace on F.Cu.",
+      "cancelled": false,
+      "traces": 1,
+      "pass": 0,
+      "warningCount": 0,
+      "fail": 1,
+      "layers": [
+        {
+          "layer": "F.Cu",
+          "poursSkipped": 0,
+          "outOfScope": 0,
+          "traces": [
+            {
+              "id": "T1",
+              "verdict": "fail",
+              "start": [
+                5000,
+                -1000
+              ],
+              "end": [
+                1000,
+                -1000
+              ],
+              "startsAt": "continues",
+              "endsAt": "continues",
+              "length": 4000,
+              "widthMin": 250,
+              "widthMax": 250,
+              "z0Min": 130.75119326508204,
+              "z0Max": 130.75119326508204,
+              "z0Mean": 130.75119326508207,
+              "inTolerance": 0,
+              "configuration": "microstrip",
+              "types": [
+                {
+                  "type": "microstrip",
+                  "share": 1
+                }
+              ],
+              "references": [
+                "stackup bottom ground"
+              ],
+              "issues": [
+                {
+                  "kind": "out-of-tolerance",
+                  "severity": "fail",
+                  "from": [
+                    5000,
+                    -1000
+                  ],
+                  "to": [
+                    1000,
+                    -1000
+                  ],
+                  "message": "Z0 130.8 \u03A9 over 4000 \u00B5m from (5000, -1000) \u00B5m to (1000, -1000) \u00B5m, outside 50 \u03A9 \u00B1 20 %."
+                }
+              ],
+              "notes": [
+                "\u0027B.Cu\u0027 has no copper below this trace anywhere along it \u2014 what a layer cleared under a trace on purpose looks like."
+              ]
+            }
+          ]
+        }
+      ],
+      "accepted": 0,
+      "staleAcceptances": []
+    }
+  }
+}

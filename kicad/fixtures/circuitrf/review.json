@@ -1,0 +1,233 @@
+{
+  "circuitrf": {
+    "version": "1.10.4",
+    "verb": "review"
+  },
+  "input": {
+    "path": "cells/stackup-present"
+  },
+  "status": "ok",
+  "exitCode": 0,
+  "outputs": [],
+  "diagnostics": [],
+  "result": {
+    "review": {
+      "path": "cells/stackup-present/layout/stackup-present.clay",
+      "technology": "stackup-present",
+      "displayUnit": "um",
+      "cancelled": false,
+      "warnings": 0,
+      "accepted": 0,
+      "notes": 3,
+      "checks": [
+        {
+          "id": "via-in-pad",
+          "title": "Via in pad",
+          "state": "not-run",
+          "reason": "No ground reference is flagged in this technology\u0027s stackup \u2014 flag the ground plane in the Technology Editor.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": []
+        },
+        {
+          "id": "ground-via-distance",
+          "title": "Ground via distance",
+          "state": "not-run",
+          "reason": "No ground reference is flagged in this technology\u0027s stackup \u2014 flag the ground plane in the Technology Editor.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": [
+            {
+              "id": "max-distance",
+              "title": "Maximum distance",
+              "kind": "length",
+              "value": 500,
+              "default": 500,
+              "text": "500 \u00B5m"
+            }
+          ]
+        },
+        {
+          "id": "shared-ground-via",
+          "title": "Shared ground via",
+          "state": "not-run",
+          "reason": "No ground reference is flagged in this technology\u0027s stackup \u2014 flag the ground plane in the Technology Editor.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": []
+        },
+        {
+          "id": "thermal-vias",
+          "title": "Thermal vias",
+          "state": "not-run",
+          "reason": "No ground reference is flagged in this technology\u0027s stackup \u2014 flag the ground plane in the Technology Editor.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": [
+            {
+              "id": "thermal-pad-area",
+              "title": "Thermal pad area",
+              "kind": "area",
+              "value": 2,
+              "default": 2,
+              "text": "2,000,000 \u00B5m\u00B2"
+            },
+            {
+              "id": "max-via-pitch",
+              "title": "Maximum via pitch",
+              "kind": "length",
+              "value": 1000,
+              "default": 1000,
+              "text": "1000 \u00B5m"
+            }
+          ]
+        },
+        {
+          "id": "stacked-traces",
+          "title": "Stacked traces",
+          "state": "ran",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": [
+            {
+              "id": "lateral-margin",
+              "title": "Lateral margin",
+              "kind": "length",
+              "value": 0,
+              "default": 0,
+              "text": "0 \u00B5m"
+            },
+            {
+              "id": "min-length",
+              "title": "Minimum length",
+              "kind": "length",
+              "value": 1000,
+              "default": 1000,
+              "text": "1000 \u00B5m"
+            }
+          ]
+        },
+        {
+          "id": "coupled-lines",
+          "title": "Coupled lines",
+          "state": "not-run",
+          "reason": "No ground reference is flagged in this technology\u0027s stackup \u2014 flag the ground plane in the Technology Editor.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": [
+            {
+              "id": "spacing",
+              "title": "Spacing",
+              "kind": "heights",
+              "value": 2,
+              "default": 2,
+              "text": "2 \u00D7 h"
+            },
+            {
+              "id": "min-length",
+              "title": "Minimum length",
+              "kind": "heights",
+              "value": 5,
+              "default": 5,
+              "text": "5 \u00D7 h"
+            }
+          ]
+        },
+        {
+          "id": "edge-copper",
+          "title": "Copper at the board edge",
+          "state": "not-run",
+          "reason": "No layer of this technology is the board outline, so there is no board edge to measure from \u2014 set the outline layer\u0027s Gerber X2 Function to Profile in the Technology Editor.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": [
+            {
+              "id": "pullback",
+              "title": "Pullback",
+              "kind": "length",
+              "value": 250,
+              "default": 250,
+              "text": "250 \u00B5m"
+            }
+          ]
+        },
+        {
+          "id": "edge-trace",
+          "title": "Traces at the board edge",
+          "state": "not-run",
+          "reason": "No layer of this technology is the board outline, so there is no board edge to measure from \u2014 set the outline layer\u0027s Gerber X2 Function to Profile in the Technology Editor.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": [
+            {
+              "id": "min-distance",
+              "title": "Minimum distance",
+              "kind": "length",
+              "value": 1000,
+              "default": 1000,
+              "text": "1000 \u00B5m"
+            }
+          ]
+        },
+        {
+          "id": "edge-stitching",
+          "title": "Edge stitching",
+          "state": "not-run",
+          "reason": "No layer of this technology is the board outline, so there is no board edge to measure from \u2014 set the outline layer\u0027s Gerber X2 Function to Profile in the Technology Editor.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": [
+            {
+              "id": "band-width",
+              "title": "Band width",
+              "kind": "length",
+              "value": 1000,
+              "default": 1000,
+              "text": "1000 \u00B5m"
+            },
+            {
+              "id": "max-gap",
+              "title": "Maximum gap",
+              "kind": "length",
+              "value": 2000,
+              "default": 2000,
+              "text": "2000 \u00B5m"
+            }
+          ]
+        },
+        {
+          "id": "impedance",
+          "title": "Impedance of the RF traces",
+          "state": "not-run",
+          "reason": "No impedance scope is saved on this layout. Choose the RF traces in the Impedance panel.",
+          "findings": 0,
+          "accepted": 0,
+          "thresholds": []
+        }
+      ],
+      "findings": [
+        {
+          "check": "via-in-pad",
+          "severity": "note",
+          "sentence": "No ground reference is flagged in this technology\u0027s stackup \u2014 flag the ground plane in the Technology Editor.",
+          "key": "via-in-pad|note"
+        },
+        {
+          "check": "edge-copper",
+          "severity": "note",
+          "sentence": "No layer of this technology is the board outline, so there is no board edge to measure from \u2014 set the outline layer\u0027s Gerber X2 Function to Profile in the Technology Editor.",
+          "key": "edge-copper|note"
+        },
+        {
+          "check": "impedance",
+          "severity": "note",
+          "sentence": "No impedance scope is saved on this layout. Choose the RF traces in the Impedance panel.",
+          "key": "impedance|note"
+        }
+      ],
+      "staleAcceptances": [],
+      "diagnostics": [],
+      "target": "pcb"
+    }
+  }
+}

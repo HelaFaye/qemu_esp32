@@ -1,0 +1,533 @@
+From 5ca1d8c5ffa93c4ccbd3b68a2d814c42aeda15a1 Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
+Date: Tue, 8 Dec 2026 07:25:07 +0000
+Subject: [PATCH 36/36] esp32s3.rmt: the transmit channels' symbols on their pins
+
+Each TX channel's symbols now reach its pin: RMT_SIG_OUTn, the GPIO
+matrix's signal 81 + n. Both levels of each symbol (bits 15 and 31) are
+queued with their times and a timer plays them. The channel keeps its
+own time (a double, in ns), so batches between TX_LIM thresholds follow
+each other with no gap and the end-of-transmission event fires at the
+last symbol's end instead of 1 ns after. After the end marker (which may
+carry one last level) the pin goes to IDLE_OUT_LV if IDLE_OUT_EN, else
+keeps its level. TX_STOP drops what hasn't reached the pin.
+
+A tick is now the group clock (RMT_SYS_CONF: APB_CLK from the clock
+device, RC_FAST or XTAL, over 1 + SCLK_DIV_NUM + DIV_A / DIV_B; reset
+value APB / 2) over the channel's DIV_CNT. It was one APB cycle times
+DIV_CNT, so ESP-IDF's 10 MHz resolution (APB / 8) came out 8 times fast.
+
+The carrier isn't modelled: only its envelope reaches the pin, and a
+channel with CARRIER_EN logs that once. Each queue holds 2048 level
+changes; beyond that changes are left off the pin (wire-dropped).
+
+esp32s3-rmt-test: the pin, from the logic analyzer's VCD, at a 100 ns
+tick: each level at its exact time, equal levels with no edge, an end
+marker's last level, the idle level; TX_STOP part-way through.
+---
+ hw/misc/esp32s3_rmt.c          | 151 ++++++++++++++++++++++++++++++---
+ hw/xtensa/esp32s3.c            |   7 ++
+ include/hw/misc/esp32s3_rmt.h  |  22 +++++
+ tests/qtest/esp32s3-rmt-test.c | 120 +++++++++++++++++++++++++-
+ 4 files changed, 285 insertions(+), 15 deletions(-)
+
+diff --git a/hw/misc/esp32s3_rmt.c b/hw/misc/esp32s3_rmt.c
+index d58cc42..04867cb 100644
+--- a/hw/misc/esp32s3_rmt.c
++++ b/hw/misc/esp32s3_rmt.c
+@@ -6,13 +6,19 @@
+  * registers keep what is written, the channel memory (RMTMEM) holds symbols, and a
+  * transmission started with TX_START walks its symbols in virtual time, raising
+  * TX_THR_EVENT every TX_LIM symbols (so a driver can refill a ping-pong buffer) and
+- * TX_END at the end marker (a zero duration). The pin is not driven; what was sent is
+- * kept, decoded, in the `last-frame` property.
++ * TX_END at the end marker (a zero duration). What was sent is also kept, decoded, in
++ * the `last-frame` property.
+  *
+- * Timing: a tick is one APB cycle (80 MHz) times the channel's DIV_CNT. The group
+- * clock divider (RMT_SYS_CONF) is ignored, so durations are approximate.
++ * The pin: each symbol's two levels go out on the channel's RMT_SIG_OUTn (the GPIO
++ * matrix's signal 81 + n) at their times, from a queue a timer plays. The channel keeps
++ * its own time, so batches (between thresholds) follow each other without gaps. After
++ * the end marker the pin goes to IDLE_OUT_LV if IDLE_OUT_EN, else keeps its level;
++ * TX_STOP cuts the queue. A tick is the group clock (RMT_SYS_CONF: APB_CLK, RC_FAST or
++ * XTAL, divided by 1 + SCLK_DIV_NUM + DIV_A / DIV_B) divided by the channel's DIV_CNT
++ * (0 is 256).
+  *
+- * Not modelled: receive channels, carrier, loop counting, DMA access.
++ * Not modelled: receive channels, the carrier (only its envelope reaches the pin; a
++ * channel with CARRIER_EN logs it once), loop counting, DMA access.
+  *
+  * This program is free software; you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License version 2 or
+@@ -20,6 +26,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include <math.h>
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qapi/error.h"
+@@ -33,12 +40,18 @@
+ #define R_INT_ENA       (0x78 / 4)
+ #define R_INT_CLR       (0x7c / 4)
+ #define R_CH0_TX_LIM    (0xa0 / 4)
++#define R_SYS_CONF      (0xc0 / 4)
+ #define R_DATE          (0xcc / 4)
+ 
++#define SYS_CONF_RESET  ((1u << 4) | (1u << 24) | (1u << 26))   /* APB / 2, active */
++
+ #define CONF0_TX_START      (1u << 0)
+ #define CONF0_MEM_RD_RST    (1u << 1)
+ #define CONF0_TX_CONTI      (1u << 3)
+ #define CONF0_MEM_WRAP      (1u << 4)
++#define CONF0_IDLE_OUT_LV   (1u << 5)
++#define CONF0_IDLE_OUT_EN   (1u << 6)
++#define CONF0_CARRIER_EN    (1u << 21)
+ #define CONF0_TX_STOP       (1u << 7)
+ #define CONF0_DIV_SHIFT     8
+ #define CONF0_MEM_SIZE_SHIFT 16
+@@ -47,7 +60,6 @@
+ #define INT_TX_ERR(ch)  (1u << (4 + (ch)))
+ #define INT_TX_THR(ch)  (1u << (8 + (ch)))
+ 
+-#define APB_NS_PER_TICK 12.5
+ 
+ static void esp32s3_rmt_update_irq(ESP32S3RmtState *s)
+ {
+@@ -59,6 +71,93 @@ static uint32_t conf0(ESP32S3RmtState *s, int ch)
+     return s->regs[R_CH0CONF0 + ch];
+ }
+ 
++/* One tick of channel ch, in ns */
++static double tick_ns(ESP32S3RmtState *s, int ch)
++{
++    const uint32_t sys = s->regs[R_SYS_CONF];
++    const uint32_t a = (sys >> 12) & 0x3f, b = (sys >> 18) & 0x3f;
++    double src;
++    switch ((sys >> 24) & 3) {
++    case 2:
++        src = ESP32S3_RC_FAST_HZ;
++        break;
++    case 3:
++        src = 40e6;
++        break;
++    default:            /* 1: APB_CLK (0 is reserved) */
++        src = s->clock ? esp32s3_clock_apb_hz(s->clock) : 80e6;
++        break;
++    }
++    double sdiv = 1 + ((sys >> 4) & 0xff);
++    if (b) {
++        sdiv += (double)a / b;
++    }
++    uint32_t div = (conf0(s, ch) >> CONF0_DIV_SHIFT) & 0xff;
++    return 1e9 * sdiv * (div ? div : 256) / src;
++}
++
++static void wire_set(ESP32S3RmtTx *tx, bool level)
++{
++    if (level != tx->level) {
++        tx->level = level;
++        qemu_set_irq(*tx->out, level);
++    }
++}
++
++/* Put on the pin every change due by now; the timer for the next */
++static void wire_run(ESP32S3RmtTx *tx)
++{
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    while (tx->wire_cnt) {
++        const ESP32S3RmtEdge *e = &tx->wire[tx->wire_rd];
++        if (e->t > now) {
++            timer_mod(&tx->wire_timer, e->t);
++            return;
++        }
++        wire_set(tx, e->level);
++        tx->wire_rd = (tx->wire_rd + 1) % ESP32S3_RMT_WIRE_LEN;
++        tx->wire_cnt--;
++    }
++}
++
++static void wire_timer_cb(void *opaque)
++{
++    wire_run(opaque);
++}
++
++static void wire_push(ESP32S3RmtState *s, ESP32S3RmtTx *tx, double t, bool level)
++{
++    if (tx->wire_cnt) {
++        ESP32S3RmtEdge *last = &tx->wire[(tx->wire_rd + tx->wire_cnt - 1) % ESP32S3_RMT_WIRE_LEN];
++        if (last->level == level) {
++            return;
++        }
++    } else if (level == tx->level) {
++        return;
++    }
++    if (tx->wire_cnt == ESP32S3_RMT_WIRE_LEN) {
++        if (!s->wire_dropped++) {
++            qemu_log_mask(LOG_UNIMP, "esp32s3.rmt: a channel's pin queue is full; "
++                          "level changes are left off the pin\n");
++        }
++        return;
++    }
++    tx->wire[(tx->wire_rd + tx->wire_cnt) % ESP32S3_RMT_WIRE_LEN] =
++        (ESP32S3RmtEdge){ .t = (int64_t)(t + 0.5), .level = level };
++    tx->wire_cnt++;
++    if (tx->wire_cnt == 1) {
++        wire_run(tx);
++    }
++}
++
++/* TX_STOP or a reset: what hasn't reached the pin yet never will */
++static void wire_cut(ESP32S3RmtTx *tx)
++{
++    wire_run(tx);
++    timer_del(&tx->wire_timer);
++    tx->wire_cnt = 0;
++}
++
+ static void esp32s3_rmt_finish_frame(ESP32S3RmtState *s, ESP32S3RmtTx *tx)
+ {
+     const uint32_t bytes = tx->bits / 8;
+@@ -79,20 +178,21 @@ static void esp32s3_rmt_run(ESP32S3RmtState *s, int ch)
+     ESP32S3RmtTx *tx = &s->tx[ch];
+     const uint32_t c0 = conf0(s, ch);
+     uint32_t blocks = (c0 >> CONF0_MEM_SIZE_SHIFT) & 0xf;
+-    uint32_t div = (c0 >> CONF0_DIV_SHIFT) & 0xff;
+     const uint32_t lim = s->regs[R_CH0_TX_LIM + ch] & 0x1ff;
++    const double tick = tick_ns(s, ch);
+     if (blocks == 0) {
+         blocks = 1;
+     }
+-    if (div == 0) {
+-        div = 256;
++    if ((c0 & CONF0_CARRIER_EN) && !s->carrier_warned) {
++        s->carrier_warned = true;
++        qemu_log_mask(LOG_UNIMP, "esp32s3.rmt: the carrier isn't modelled; only its "
++                      "envelope reaches the pin\n");
+     }
+     uint32_t words = blocks * ESP32S3_RMT_WORDS_PER_BLOCK;
+     if (ch * ESP32S3_RMT_WORDS_PER_BLOCK + words > ARRAY_SIZE(s->mem)) {
+         words = ARRAY_SIZE(s->mem) - ch * ESP32S3_RMT_WORDS_PER_BLOCK;
+     }
+ 
+-    uint64_t ticks = 0;
+     tx->pending = 0;
+     tx->finished = false;
+     for (;;) {
+@@ -108,13 +208,19 @@ static void esp32s3_rmt_run(ESP32S3RmtState *s, int ch)
+         }
+         const uint32_t w = s->mem[ch * ESP32S3_RMT_WORDS_PER_BLOCK + tx->pos++];
+         const uint32_t d0 = w & 0x7fff, d1 = (w >> 16) & 0x7fff;
++        const bool l0 = (w >> 15) & 1, l1 = (w >> 31) & 1;
++        if (d0) {
++            wire_push(s, tx, tx->t_next, l0);
++            tx->t_next += d0 * tick;
++        }
+         if (d0 == 0 || d1 == 0) {
+-            ticks += d0;                  /* An end marker may carry one last level */
++            /* An end marker may carry one last level */
+             tx->pending = INT_TX_END(ch);
+             tx->finished = true;
+             break;
+         }
+-        ticks += d0 + d1;
++        wire_push(s, tx, tx->t_next, l1);
++        tx->t_next += d1 * tick;
+         if (tx->bits < ESP32S3_RMT_FRAME_MAX * 8) {
+             if (d0 > d1) {
+                 tx->frame[tx->bits / 8] |= 0x80 >> (tx->bits % 8);
+@@ -132,8 +238,12 @@ static void esp32s3_rmt_run(ESP32S3RmtState *s, int ch)
+             break;
+         }
+     }
+-    const int64_t ns = (int64_t) (ticks * div * APB_NS_PER_TICK) + 1;
+-    timer_mod(&tx->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
++    if (tx->finished && (c0 & CONF0_IDLE_OUT_EN)) {
++        wire_push(s, tx, tx->t_next, c0 & CONF0_IDLE_OUT_LV);
++    }
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    const int64_t end = (int64_t)ceil(tx->t_next);
++    timer_mod(&tx->timer, end > now ? end : now + 1);
+ }
+ 
+ static void esp32s3_rmt_timer_ch(ESP32S3RmtState *s, int ch)
+@@ -182,6 +292,7 @@ static void esp32s3_rmt_start(ESP32S3RmtState *s, int ch)
+     tx->sent = 0;
+     tx->bits = 0;
+     memset(tx->frame, 0, sizeof(tx->frame));
++    tx->t_next = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     esp32s3_rmt_run(s, ch);
+ }
+ 
+@@ -242,6 +353,10 @@ static void esp32s3_rmt_write(void *opaque, hwaddr addr, uint64_t value, unsigne
+         if (value & CONF0_TX_STOP) {
+             timer_del(&s->tx[ch].timer);
+             s->tx[ch].active = false;
++            wire_cut(&s->tx[ch]);
++            if (value & CONF0_IDLE_OUT_EN) {
++                wire_set(&s->tx[ch], value & CONF0_IDLE_OUT_LV);
++            }
+         }
+         if (value & CONF0_TX_START) {
+             esp32s3_rmt_start(s, ch);
+@@ -276,8 +391,11 @@ static void esp32s3_rmt_reset(DeviceState *dev)
+     for (int ch = 0; ch < ESP32S3_RMT_TX_CHANNELS; ch++) {
+         timer_del(&s->tx[ch].timer);
+         s->tx[ch].active = false;
++        wire_cut(&s->tx[ch]);
++        wire_set(&s->tx[ch], 0);
+     }
+     memset(s->regs, 0, sizeof(s->regs));
++    s->regs[R_SYS_CONF] = SYS_CONF_RESET;
+     s->int_raw = 0;
+     s->int_ena = 0;
+     qemu_irq_lower(s->irq);
+@@ -291,7 +409,12 @@ static void esp32s3_rmt_init(Object *obj)
+     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+     for (int ch = 0; ch < ESP32S3_RMT_TX_CHANNELS; ch++) {
+         timer_init_ns(&s->tx[ch].timer, QEMU_CLOCK_VIRTUAL, timer_cb[ch], s);
++        timer_init_ns(&s->tx[ch].wire_timer, QEMU_CLOCK_VIRTUAL, wire_timer_cb, &s->tx[ch]);
++        s->tx[ch].out = &s->tx_out[ch];
+     }
++    qdev_init_gpio_out_named(DEVICE(obj), s->tx_out, ESP32S3_RMT_SIG_OUT,
++                             ESP32S3_RMT_TX_CHANNELS);
++    object_property_add_uint32_ptr(obj, "wire-dropped", &s->wire_dropped, OBJ_PROP_FLAG_READ);
+     object_property_add_str(obj, "last-frame", esp32s3_rmt_get_last_frame, NULL);
+     object_property_add_uint32_ptr(obj, "frames", &s->frames, OBJ_PROP_FLAG_READ);
+ }
+diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
+index a9b1a40..f68ef27 100644
+--- a/hw/xtensa/esp32s3.c
++++ b/hw/xtensa/esp32s3.c
+@@ -1244,11 +1244,18 @@ static void esp32s3_machine_init(MachineState *machine)
+     /* RMT: transmissions finish (ESP-IDF's rmt_tx waits for TX_END; Arduino's
+      * RGB_BUILTIN LED and neopixelWrite go through it) */
+     {
++        ss->rmt.clock = &ss->clock;
+         sysbus_realize(SYS_BUS_DEVICE(&ss->rmt), &error_fatal);
+         memory_region_add_subregion_overlap(sys_mem, DR_REG_RMT_BASE,
+                                             sysbus_mmio_get_region(SYS_BUS_DEVICE(&ss->rmt), 0), 0);
+         sysbus_connect_irq(SYS_BUS_DEVICE(&ss->rmt), 0,
+                            qdev_get_gpio_in(DEVICE(&ss->intmatrix), ETS_RMT_INTR_SOURCE));
++        /* Each TX channel's pin signal: RMT_SIG_OUT0_IDX 81 + n */
++        for (int n = 0; n < ESP32S3_RMT_TX_CHANNELS; n++) {
++            qdev_connect_gpio_out_named(DEVICE(&ss->rmt), ESP32S3_RMT_SIG_OUT, n,
++                                        qdev_get_gpio_in_named(DEVICE(&ss->gpio),
++                                                               ESP32S3_GPIO_SIG_OUT, 81 + n));
++        }
+     }
+ 
+     /* The radio as an SDR: the MAC's dump engine and the SRAM bank it writes, above the
+diff --git a/include/hw/misc/esp32s3_rmt.h b/include/hw/misc/esp32s3_rmt.h
+index c1d0eb0..de43847 100644
+--- a/include/hw/misc/esp32s3_rmt.h
++++ b/include/hw/misc/esp32s3_rmt.h
+@@ -10,6 +10,7 @@
+ 
+ #include "hw/sysbus.h"
+ #include "qemu/timer.h"
++#include "hw/xtensa/esp32s3_clk.h"
+ 
+ #define TYPE_ESP32S3_RMT "esp32s3.rmt"
+ #define ESP32S3_RMT(obj) OBJECT_CHECK(ESP32S3RmtState, (obj), TYPE_ESP32S3_RMT)
+@@ -20,6 +21,15 @@
+ #define ESP32S3_RMT_REGS_SIZE       0xd0
+ #define ESP32S3_RMT_MEM_OFFSET      0x800   /* RMTMEM, 0x60016800 */
+ #define ESP32S3_RMT_FRAME_MAX       256     /* Decoded bytes kept per transmission */
++#define ESP32S3_RMT_WIRE_LEN        2048    /* Level changes queued per channel */
++
++/* Output GPIOs: each TX channel's pin signal (RMT_SIG_OUTn, GPIO matrix 81 + n) */
++#define ESP32S3_RMT_SIG_OUT         "sig-out"
++
++typedef struct ESP32S3RmtEdge {
++    int64_t t;              /* virtual ns */
++    bool level;
++} ESP32S3RmtEdge;
+ 
+ typedef struct ESP32S3RmtTx {
+     bool active;
+@@ -30,6 +40,14 @@ typedef struct ESP32S3RmtTx {
+     QEMUTimer timer;
+     uint32_t pending;       /* Interrupt bits to raise when the timer fires */
+     bool finished;          /* The transmission ends when the timer fires */
++
++    /* The pin: symbols' levels at their times, played by wire_timer */
++    double t_next;          /* when the next symbol starts (virtual ns) */
++    ESP32S3RmtEdge wire[ESP32S3_RMT_WIRE_LEN];
++    uint32_t wire_rd, wire_cnt;
++    QEMUTimer wire_timer;
++    bool level;             /* on the pin now */
++    qemu_irq *out;          /* &tx_out[n] */
+ } ESP32S3RmtTx;
+ 
+ typedef struct ESP32S3RmtState {
+@@ -42,10 +60,14 @@ typedef struct ESP32S3RmtState {
+     uint32_t int_raw;
+     uint32_t int_ena;
+     ESP32S3RmtTx tx[ESP32S3_RMT_TX_CHANNELS];
++    qemu_irq tx_out[ESP32S3_RMT_TX_CHANNELS];
+ 
+     /* For tests: what the last finished transmission carried, decoded as
+      * WS2812-style bits (a symbol whose high time is longer than its low time is a 1),
+      * most significant bit first, as hex; and how many transmissions have finished. */
+     char *last_frame;
+     uint32_t frames;
++    uint32_t wire_dropped;      /* level changes the queues had no room for */
++    bool carrier_warned;
++    ESP32S3ClockState *clock;   /* for APB_CLK; NULL: 80 MHz */
+ } ESP32S3RmtState;
+diff --git a/tests/qtest/esp32s3-rmt-test.c b/tests/qtest/esp32s3-rmt-test.c
+index c84b346..7a677a7 100644
+--- a/tests/qtest/esp32s3-rmt-test.c
++++ b/tests/qtest/esp32s3-rmt-test.c
+@@ -2,7 +2,9 @@
+  * QTest for the ESP32-S3 RMT's transmit side: symbols written to RMTMEM and started with
+  * TX_START are sent in virtual time; TX_END is raised at the end marker, TX_THR_EVENT
+  * every TX_LIM symbols, and the bits sent (WS2812 timing: a long high is a 1) are kept
+- * in the device's `last-frame` property.
++ * in the device's `last-frame` property. The pin (through the GPIO matrix, recorded by
++ * the logic analyzer) carries each symbol's levels at the group and channel clocks'
++ * tick, then the idle level; TX_STOP ends it at once.
+  *
+  * This program is free software; you can redistribute it and/or modify
+  * it under the terms of the GNU General Public License version 2 or
+@@ -21,8 +23,21 @@
+ #define INT_ENA         (RMT_BASE + 0x78)
+ #define INT_CLR         (RMT_BASE + 0x7c)
+ #define CH0_TX_LIM      (RMT_BASE + 0xa0)
++#define SYS_CONF        (RMT_BASE + 0xc0)
+ #define DATE            (RMT_BASE + 0xcc)
+ 
++#define GPIO_OUT_SEL(n) (0x60004000 + 0x554 + 4 * (n))
++#define RMT_SIG_OUT0    81
++#define PIN             7
++
++#define IDLE_OUT_LV     BIT(5)
++#define IDLE_OUT_EN     BIT(6)
++#define TX_STOP         BIT(7)
++#define DIV(n)          ((uint32_t)(n) << 8)
++#define MEM_SIZE(n)     ((uint32_t)(n) << 16)
++/* The group clock: APB_CLK (80 MHz) / (1 + n) */
++#define SCLK_APB_DIV(n) ((((uint32_t)(n) - 1) << 4) | (1u << 24) | (1u << 26) | BIT(31))
++
+ /* One WS2812 bit at 80 ticks per microsecond: a 1 is 0.8 us high, 0.45 us low */
+ static uint32_t symbol(bool one)
+ {
+@@ -98,10 +113,113 @@ static void test_threshold(void)
+     qtest_quit(qts);
+ }
+ 
++static uint32_t sym(int l0, int d0, int l1, int d1)
++{
++    return d0 | (l0 ? BIT(15) : 0) | ((uint32_t)d1 << 16) | (l1 ? BIT(31) : 0);
++}
++
++/* GPIO7's changes after the start ($dumpvars and routing left out), times relative to t0 */
++static int pin_edges(const char *path, int64_t t0, int64_t *t, int *level, int max)
++{
++    g_autofree char *vcd = NULL;
++    g_assert(g_file_get_contents(path, &vcd, NULL, NULL));
++    const char *p = strstr(vcd, "$enddefinitions");
++    int64_t now = 0;
++    int n = 0;
++    g_assert(p);
++    for (p = strchr(p, '\n'); p && *p; p = strchr(p + 1, '\n')) {
++        if (p[1] == '#') {
++            now = g_ascii_strtoll(p + 2, NULL, 10);
++        } else if ((p[1] == '0' || p[1] == '1') && p[2] == '!' + PIN && now >= t0 && n < max) {
++            t[n] = now - t0;
++            level[n++] = p[1] - '0';
++        }
++    }
++    return n;
++}
++
++static QTestState *pin_start(char **path)
++{
++    int fd = g_file_open_tmp("esp32s3-rmt-XXXXXX.vcd", path, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    QTestState *qts = qtest_initf("-machine esp32s3 "
++                                  "-global driver=esp32s3.gpio,property=la-file,value=%s "
++                                  "-global driver=esp32s3.gpio,property=la-pins,value=%u",
++                                  *path, 1u << PIN);
++    qtest_writel(qts, GPIO_OUT_SEL(PIN), RMT_SIG_OUT0);
++    qtest_writel(qts, SYS_CONF, SCLK_APB_DIV(8));          /* 10 MHz */
++    return qts;
++}
++
++/*
++ * Symbols' levels at their times: a 100 ns tick (APB / 8, DIV_CNT 1), a low-first
++ * symbol, a symbol with equal levels (no edge between them), then an end marker that
++ * carries one last level and the idle level after it
++ */
++static void test_pin(void)
++{
++    char *path;
++    QTestState *qts = pin_start(&path);
++    qtest_writel(qts, RMT_MEM + 0, sym(1, 4, 0, 9));
++    qtest_writel(qts, RMT_MEM + 4, sym(0, 3, 1, 8));
++    qtest_writel(qts, RMT_MEM + 8, sym(1, 2, 1, 5));
++    qtest_writel(qts, RMT_MEM + 12, sym(0, 6, 0, 0));       /* end marker, low 600 ns */
++    int64_t t0 = qtest_clock_step(qts, 1000);
++    qtest_writel(qts, CH0CONF0, IDLE_OUT_EN | IDLE_OUT_LV | MEM_SIZE(1) | DIV(1) | BIT(0));
++    qtest_clock_step(qts, 10000);
++    g_assert_cmphex(qtest_readl(qts, INT_RAW) & BIT(0), ==, BIT(0));
++    qtest_quit(qts);
++
++    int64_t t[16];
++    int level[16];
++    int n = pin_edges(path, t0, t, level, 16);
++    unlink(path);
++    g_free(path);
++    /* 1 @0, 0 @400, 0 (no change), 1 @1600, 1 @2400 (no change), 0 @3100, idle 1 @3700 */
++    static const int64_t want_t[] = { 0, 400, 1600, 3100, 3700 };
++    static const int want_l[] = { 1, 0, 1, 0, 1 };
++    g_assert_cmpint(n, ==, 5);
++    for (int i = 0; i < n; i++) {
++        g_assert_cmpint(t[i], ==, want_t[i]);
++        g_assert_cmpint(level[i], ==, want_l[i]);
++    }
++}
++
++/* TX_STOP: the pin goes to the idle level at once, and nothing queued follows */
++static void test_pin_stop(void)
++{
++    char *path;
++    QTestState *qts = pin_start(&path);
++    for (int w = 0; w < 47; w++) {
++        qtest_writel(qts, RMT_MEM + 4 * w, sym(1, 10, 0, 10));    /* 2 us each */
++    }
++    qtest_writel(qts, RMT_MEM + 4 * 47, 0);
++    int64_t t0 = qtest_clock_step(qts, 1000);
++    qtest_writel(qts, CH0CONF0, IDLE_OUT_EN | MEM_SIZE(1) | DIV(1) | BIT(0));
++    qtest_clock_step(qts, 5500);                            /* into the third symbol */
++    qtest_writel(qts, CH0CONF0, IDLE_OUT_EN | MEM_SIZE(1) | DIV(1) | TX_STOP);
++    qtest_clock_step(qts, 100000);
++    qtest_quit(qts);
++
++    int64_t t[16];
++    int level[16];
++    int n = pin_edges(path, t0, t, level, 16);
++    unlink(path);
++    g_free(path);
++    /* 1 @0, 0 @1000, 1 @2000, 0 @3000, 1 @4000, 0 @5000 (the second symbol's low), then
++     * the third symbol's high at 6000 never comes; idle low is already the level */
++    g_assert_cmpint(n, ==, 6);
++    g_assert_cmpint(t[5], ==, 5000);
++    g_assert_cmpint(level[5], ==, 0);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+     qtest_add_func("/esp32s3/rmt/frame", test_frame);
+     qtest_add_func("/esp32s3/rmt/threshold", test_threshold);
++    qtest_add_func("/esp32s3/rmt/pin", test_pin);
++    qtest_add_func("/esp32s3/rmt/pin_stop", test_pin_stop);
+     return g_test_run();
+ }
+-- 
+2.43.0
+

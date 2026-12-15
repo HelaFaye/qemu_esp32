@@ -11,20 +11,24 @@ patched tree, `tests/qtest/`:
 | Test | Covers |
 |---|---|
 | `esp32s3-intmatrix-test` | The interrupt matrix's status registers |
-| `esp32s3-gpio-test` | Pins, the GPIO matrix, IO_MUX pulls, interrupts |
-| `esp32s3-gpspi-test` | GP-SPI2/3: chip selects, phases, timing, GDMA |
+| `esp32s3-gpio-test` | Pins, the GPIO matrix, IO_MUX pulls, interrupts, the logic analyzer (with `la-drive`'s drive and pull wires) |
+| `esp32s3-gpspi-test` | GP-SPI2/3: chip selects, phases, timing, GDMA; the pins from the analyzer's VCD in modes 0 and 3 (CS until TRANS_DONE, every SCLK edge and MOSI bit at 10 MHz) |
 | `esp32s3-spi-devices-test` | ILI9341, XPT2046, SD; a display's power domain; noise on its wires |
-| `esp32s3-i2c-test` | I2C0/1: transfers, NACKs, long writes |
+| `esp32s3-i2c-test` | I2C0/1: transfers, NACKs, long writes; the pins from the analyzer's VCD with a TMP105 (START, address, ACKs, repeated START, its bytes, NACK, STOP; SCL low and high to the ns) |
 | `esp32s3-i2c-devices-test` | SSD1306, touch, keyboard, MCP23017, buttons and encoders, the ICM-45686 IMU's FIFO and motion; power domains; bus noise; pin glitches |
 | `esp32s3-sx1262-test` | Two QEMUs' radios on one air |
 | `esp32s3-usb-serial-jtag-test` | USB Serial/JTAG with and without a host; IN_EMPTY while the FIFO is empty |
 | `esp32s3-brownout-test` | The supply, the brown-out detector, power cuts |
-| `esp32s3-phy-test` | What Wi-Fi start-up polls (calibrations, the MAC's reset), the temperature sensor, ADC conversions; LEDC's registers |
+| `esp32s3-phy-test` | What Wi-Fi start-up polls (calibrations, the MAC's reset), the temperature sensor, ADC conversions |
 | `esp32s3-wifi-test` | The Wi-Fi MAC and access point: a beacon received, the receive registers ESP-IDF follows, a reload, a probe answered, nothing off channel; malformed input: transmit lengths from 0 to 4095, an SSID element too long for its frame, a frame larger than the guest's buffer, short data frames |
-| `esp32s3-rmt-test` | The RMT's transmit side: an LED's three bytes sent and read back, the threshold and end interrupts on a wrapping transmission |
+| `esp32s3-rmt-test` | The RMT's transmit side: an LED's three bytes sent and read back, the threshold and end interrupts on a wrapping transmission; the pin from the analyzer's VCD at a 100 ns tick (each level at its time, equal levels with no edge, an end marker's level, the idle level) and TX_STOP part-way |
 | `esp32s3-mmu-test` | One flash page at two virtual pages: unmapping one leaves the other readable |
-| `esp32s3-sdr-test` | The dump engine: tuning by the analog I2C master and the hop register, a tone at each rate (its level, its offset, not its image), noise and the gain field, which bank and lanes a capture writes, an AM/Manchester burst read back bit by bit |
-| `esp32s3-i2spi-test` | An I2SPI chain and ICM-45686s: identity reads, sensor power, one-hot arming, the strobe and software chip selects, malformed frames, an empty cable, a mis-flashed node, a two-select fight seen; the FIFO's packets |
+| `esp32s3-sdr-test` | The dump engine: tuning by the analog I2C master and the hop register, a tone at each rate (its level, its offset, not its image), noise and the gain field, which bank and lanes a capture writes, an AM/Manchester burst read back bit by bit; echoes (cancelling, doubling, halving) and fading (Rician, a fixed Rayleigh draw and its seed, Doppler-spread mean power, and its distribution over 300 seeds against the closed form the air hub's fading is checked against too) |
+| `esp32s3-i2spi-test` | An I2SPI chain and ICM-45686s: identity reads, sensor power, one-hot arming, the strobe and software chip selects, malformed frames, an empty cable, a mis-flashed node, a two-select fight seen; fan-hub READY capability and live pin transitions; locally powered hub selection without sensor-power commands; the FIFO's packets; a full chain of 240 ICM-45686s, each reached alone |
+| `esp32s3-clock-test` | The cores' clock (CCOUNT's rate): each SYSCLK_CONF/CPU_PER_CONF selection on the SoC's clock and both cores' clk-in, and a reset back to 80 MHz |
+| `esp32s3-uart-wire-test` | UART1's TXD on a pin, from the analyzer's VCD: 8N1 at 1 Mbaud back to back, 7E1.5 at 115200 from a fractional divider with the format and rate changed while it sends, TXD_INV; every edge within 1 ns; TX_DONE and FSM_STATUS busy until the last stop bit |
+| `esp32s3-uart-rx-timeout-test` | UART0's receive timeout from a socket on its serial line: it comes when the line goes idle with bytes in the FIFO, and comes again when INT_CLR clears it while bytes still wait (bytes that arrived as the handler drained the FIFO); it stays away once the FIFO is empty |
+| `esp32s3-ledc-test` | LEDC PWM on a pin from the analyzer's VCD: edges at their exact times, the duty fraction's dither, an update from the next period and a fade with its end interrupt, the overflow interrupt, the idle level and timer reset, the timer's count |
 | `esp32s3-lcd-cam-test` | LCD_CAM: an ST7789 on its parallel bus, commands and pixels by GDMA, byte order, the done interrupt; the glass read back exactly |
 
 ```sh
@@ -33,7 +37,8 @@ for t in esp32s3-intmatrix-test esp32s3-gpio-test esp32s3-gpspi-test esp32s3-spi
          esp32s3-i2c-test esp32s3-i2c-devices-test esp32s3-sx1262-test \
          esp32s3-usb-serial-jtag-test esp32s3-brownout-test esp32s3-phy-test \
          esp32s3-lcd-cam-test esp32s3-wifi-test esp32s3-rmt-test esp32s3-mmu-test esp32s3-sdr-test \
-         esp32s3-i2spi-test; do
+         esp32s3-i2spi-test esp32s3-clock-test esp32s3-uart-wire-test esp32s3-ledc-test \
+         esp32s3-uart-rx-timeout-test; do
   ninja tests/qtest/$t && QTEST_QEMU_BINARY=./qemu-system-xtensa ./tests/qtest/$t
 done
 ```
@@ -43,7 +48,7 @@ with `--enable-asan --enable-ubsan` and run the same tests with
 `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1`. Do this
 for a change to anything that parses what the guest or the network gives it.
 
-The Python tools have their own: `python3 -m pytest radio/ faults/ kicad/`.
+The Python tools have their own: `python3 -m pytest radio/ faults/ kicad/ la/`.
 
 ## Real firmware as test cases
 

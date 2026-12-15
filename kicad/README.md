@@ -36,5 +36,36 @@ What it does:
 touch carrier, with and without pin names); `test_kiboard.py` checks kiboard reads it
 back to the hand-written board in `firmware/boards.py`, and that QEMU starts with it.
 
-Next (docs/stress-testing.md, 5): the routing (trace lengths, nets running side by side,
-distance to the antenna) into bus-noise rates per net, and a KiCad action plugin.
+## The traces, with circuitRF (optional)
+
+`rfcheck.py` puts a board through [circuitRF](https://github.com/potatobeanradio/circuitRF)'s
+impedance analysis and layout review (its command line: install a release, or `--circuitrf
+PATH`, or `$CIRCUITRF`) and gives the results by KiCad net:
+
+```sh
+kicad/rfcheck.py my-board.kicad_pcb [--target 50] [--max-freq 2.5GHz] [--json out.json]
+```
+
+Per trace: Z0 (min, average, max) over its length from quasi-static cross-sections of the
+board's stackup, its line type, and what's wrong (out of band, a broken return path, no
+copper under it); then the review's checks that ran and their findings. It needs the
+board's stackup (KiCad: Board Setup > Physical Stackup), and refuses without one. Some of
+circuitRF's checks need what a .kicad_pcb doesn't say (which layer is the ground plane,
+the outline's function); they're listed as not run, with circuitRF's reason. Tests
+(`test_rfcheck.py`) run on saved reports without circuitRF, and against it when installed.
+
+Each trace also gets its capacitance, C = length sqrt(eps_eff) / (c Z0), eps_eff from the
+stackup's dielectric beside it (Hammerstad's microstrip formula; eps_r, an upper bound, for
+other line types). For the logic analyzer's pin model, name the nets on the chip's pins:
+
+```sh
+kicad/rfcheck.py my-board.kicad_pcb --pins GPIO9=SDA,GPIO10=SCL --board-json traces.json
+la/la.py compare real.sr emulated.vcd ... --board my-board.json,traces.json
+```
+
+`traces.json` holds each pin's `c_trace`, which [pinsim](../la/README.md#the-pins-analog-side-pinsimpy)
+adds to the pad, wire and analyzer capacitance. A few cm of trace is a pF or two; the jumper
+wire and the analyzer's input usually weigh more.
+
+Next (docs/stress-testing.md, 5): from those numbers and the routing (lengths, nets side
+by side, distance to the antenna) to bus-noise rates per net, and a KiCad action plugin.
