@@ -27,6 +27,7 @@ patched tree, `tests/qtest/`:
 | `esp32s3-i2spi-test` | An I2SPI chain and ICM-45686s: identity reads, sensor power, one-hot arming, the strobe and software chip selects, malformed frames, an empty cable, a mis-flashed node, a two-select fight seen; fan-hub READY capability and live pin transitions; locally powered hub selection without sensor-power commands; the FIFO's packets; a full chain of 240 ICM-45686s, each reached alone |
 | `esp32s3-clock-test` | The cores' clock (CCOUNT's rate): each SYSCLK_CONF/CPU_PER_CONF selection on the SoC's clock and both cores' clk-in, and a reset back to 80 MHz |
 | `esp32s3-uart-wire-test` | UART1's TXD on a pin, from the analyzer's VCD: 8N1 at 1 Mbaud back to back, 7E1.5 at 115200 from a fractional divider with the format and rate changed while it sends, TXD_INV; every edge within 1 ns; TX_DONE and FSM_STATUS busy until the last stop bit |
+| `esp32s3-exi-host-test` | GP-SPI2 as a slave under the EXI host (patch 0044): a full-duplex transfer from W0–W15 and one through the GDMA as ESP-IDF's driver sets it up (8-byte header, both directions checked), `SLAVE1.DATA_BITLEN`, `TRANS_DONE` and `CMD.USR`; an unarmed slave ignored; `wait`, INT, `waitint` and its timeout |
 | `esp32s3-uart-rx-timeout-test` | UART0's receive timeout from a socket on its serial line: it comes when the line goes idle with bytes in the FIFO, and comes again when INT_CLR clears it while bytes still wait (bytes that arrived as the handler drained the FIFO); it stays away once the FIFO is empty |
 | `esp32s3-ledc-test` | LEDC PWM on a pin from the analyzer's VCD: edges at their exact times, the duty fraction's dither, an update from the next period and a fade with its end interrupt, the overflow interrupt, the idle level and timer reset, the timer's count |
 | `esp32s3-lcd-cam-test` | LCD_CAM: an ST7789 on its parallel bus, commands and pixels by GDMA, byte order, the done interrupt; the glass read back exactly |
@@ -38,7 +39,7 @@ for t in esp32s3-intmatrix-test esp32s3-gpio-test esp32s3-gpspi-test esp32s3-spi
          esp32s3-usb-serial-jtag-test esp32s3-brownout-test esp32s3-phy-test \
          esp32s3-lcd-cam-test esp32s3-wifi-test esp32s3-rmt-test esp32s3-mmu-test esp32s3-sdr-test \
          esp32s3-i2spi-test esp32s3-clock-test esp32s3-uart-wire-test esp32s3-ledc-test \
-         esp32s3-uart-rx-timeout-test; do
+         esp32s3-uart-rx-timeout-test esp32s3-exi-host-test; do
   ninja tests/qtest/$t && QTEST_QEMU_BINARY=./qemu-system-xtensa ./tests/qtest/$t
 done
 ```

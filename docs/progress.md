@@ -1,6 +1,50 @@
 # QEMU project progress
 
-_Last updated: 2026-12-14 (America/Los_Angeles)_
+_Last updated: 2026-12-15 (America/Los_Angeles)_
+
+## 2026-12-15 — GP-SPI slave mode and an EXI host (0044); exi-slave firmware
+
+For AllTheFish, the ESP32-S3 is a GameCube Serial Port 2 device: an SPI slave on SP2, with its
+microSD card and Wi-Fi behind it. The GP-SPI model was master-only (`CMD.USR` in slave mode
+logged "unimplemented"), so no SP2 firmware could run.
+
+### What changed
+
+- **Patch 0044: slave mode in `esp32s3.gpspi`.** It follows ESP-IDF's `spi_slave` driver,
+  read at v6.1.1 (`051e4c4`, the HAL and `spi_ll.h`) and run at v5.5.6. The patch row lists its
+  behaviour and its assumptions.
+  - One finding: v5.5.6 never sets `USER.USR_MOSI`/`USR_MISO` in slave mode (v6.1.1 does).
+    The model therefore moves both directions regardless of them; requiring them made every byte
+    go missing under v5.5.6.
+- **Patch 0044: `esp32s3.exi-host`.** It plays the GameCube side over a chardev. Its answers
+  carry the virtual time of their event.
+- **`firmware/exi-slave`:** an ESP-IDF app speaking the two-phase framing from AllTheFish's
+  handoff: an 8-byte header, INT low when the payload is armed, then the payload. `check.py`
+  drives it through the EXI host.
+- **CI:** the qtest joins the QEMU workflow's list, and a new `exi-slave` job runs in
+  `firmware.yml`.
+
+### Verified (locally, this session)
+
+- `esp32s3-exi-host-test`: 3/3 pass. Every `esp32s3-*` qtest passes: 20 programs, the GP-SPI
+  master tests among them. The 44 patches apply from BASE and equal the tree.
+- **`exi-slave` with ESP-IDF v5.5.6 under `-icount 2`:** six reads at 27 MHz (512 and 1024 B),
+  every byte, the status, INT low then high, and the firmware's full-length reports all correct.
+- **Turnaround in virtual time**, from the header's last bit to INT low: 37–59 µs, with
+  outliers of 205–226 µs. The firmware's own clock agreed (30–51 µs to arming).
+  - These are emulated, instruction-counted numbers, not a chip's.
+  - They suggest that a task-based slave misses the handoff's fixed 15–25 µs gap, and that
+    waiting on INT is the safer design. Real timing needs a board and an analyzer.
+
+### Not verified
+
+- The model's assumptions:
+  - SLAVE1's count for short transfers;
+  - what an unarmed slave sends;
+  - 0xFF past the TX data;
+  - none of the slave's pins drawn on the logic analyzer.
+- The slave's output timing at 27–32 MHz. The emulator moves bytes, not edges.
+- v6.1.1 run end to end. It is the version AllTheFish pins; only its source was read.
 
 ## 2026-12-14 — master and the work branch are one history again
 
