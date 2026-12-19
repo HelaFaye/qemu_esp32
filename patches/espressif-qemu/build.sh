@@ -78,6 +78,17 @@ for PATCH in "$HERE"/*.patch; do
             echo "===== post-previous-patches tests/qtest/esp32s3-gpio-test.c =====" >&2
             nl -ba "$DIR/tests/qtest/esp32s3-gpio-test.c" | sed -n '1,50p;315,350p' >&2
         fi
+        # Show precisely which hunks reject after aborting the failed mail patch.
+        git -C "$DIR" am --abort >/dev/null 2>&1 || true
+        git -C "$DIR" apply --reject --whitespace=nowarn "$PATCH" || true
+        for REJECT in "$DIR/hw/gpio/esp32s3_gpio.c.rej" \
+                      "$DIR/include/hw/gpio/esp32s3_gpio.h.rej" \
+                      "$DIR/tests/qtest/esp32s3-gpio-test.c.rej"; do
+            if [ -f "$REJECT" ]; then
+                echo "===== rejected hunks: $REJECT =====" >&2
+                cat "$REJECT" >&2
+            fi
+        done
         exit 1
     fi
 done
