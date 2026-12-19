@@ -21,13 +21,31 @@ mid-byte CS-abort test. The descriptor test exercises the Espressif QEMU GDMA li
 implementation at the pinned base in `patches/espressif-qemu/BASE`, not physical DMA
 prefetch or cache-coherency behavior.
 
-At this checkpoint the code and documentation are committed to the stacked branch, but the
-new patch has not yet been applied by QEMU CI. Do not treat these tests as passed until the
-45-patch build and qtest workflow succeeds. PR #6's previously green CI remains independent
-and unchanged. The AllTheFish board and platform workflows on head `0a30dc9` were still
-queued at last check; leave them running and do not update
-`firmware/sp2-exi/qemu_esp32.commit` until PR #6 is merged and its exact merge SHA passes
-the downstream fixture.
+The first QEMU PR #7 run [50514441894](https://github.com/HelaFaye/qemu_esp32/actions/runs/50514441894)
+built the 45-patch tree successfully. Host tools and the initial four EXI-host qtests passed,
+including the linked-descriptor transfer. The pending-reset qtest failed its reply-prefix
+assertion; the log did not print the actual reply, so the suspected cause is that the test wrote
+the reset before QEMU had consumed the asynchronous chardev command. Patch 0045 was amended to
+allow a short host scheduling window (50 microseconds) before advancing virtual time, and to
+print the actual host reply in any future failure. The patch hunk counts were corrected in the
+same follow-up.
+
+The amended patch is at
+`df521db2d9de53eccdba7be76a42138a3cb87ecd`. Retry workflow
+[50516495342](https://github.com/HelaFaye/qemu_esp32/actions/runs/50516495342) is queued.
+Do not count the reset test as passing until the retry's qtest output confirms both cancellation
+of stale `TRANS_DONE` and successful re-arm.
+
+PR #6's previously green CI remains independent and unchanged. The AllTheFish KiCad job now
+passes with 223 stock symbol libraries, 155 stock footprint libraries, all 4 referenced symbol
+and 10 footprint nicknames resolved, matching 33 nets/143 pins, and a fresh A3 schematic PDF/SVG.
+Its report has 0 errors and 2 warnings, both `lib_symbol_mismatch` for Y1
+(`Device:Crystal_GND24`) and J2 (`Connector:Micro_SD_Card`); these symbol-copy differences
+still need comparison against the pinned KiCad 9.0.9 libraries before disposition. Artifact
+[17320612997](https://github.com/HelaFaye/AllTheFish/actions/runs/50514586664/artifacts/17320612997).
+The corrected-head AllTheFish platform run and earlier runtime-only jobs remain pending at this
+checkpoint. Do not update `firmware/sp2-exi/qemu_esp32.commit` until PR #6 is merged and its
+exact merge SHA passes the downstream fixture.
 
 ## 2026-12-19 — GP-SPI slave mode and test-side EXI host (patch 0044)
 
