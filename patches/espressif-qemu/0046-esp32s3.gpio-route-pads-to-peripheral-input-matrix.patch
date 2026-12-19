@@ -16,10 +16,10 @@ Add qtests for pad fan-out, changing levels, inversion, constants,
 input-enable changes, GPIO48 and reserved selectors.
 
 ---
- hw/gpio/esp32s3_gpio.c          | 54 ++++++++++++++++++++++++++++++++++++++++++++++++++++++
- include/hw/gpio/esp32s3_gpio.h  |  3 +++
- tests/qtest/esp32s3-gpio-test.c | 63 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 120 insertions(+)
+ hw/gpio/esp32s3_gpio.c          | 43 +++++++++++++++++++++++++++++++++++++++++++
+ include/hw/gpio/esp32s3_gpio.h |  3 +++
+ tests/qtest/esp32s3-gpio-test.c | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 107 insertions(+)
 
 diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 --- a/hw/gpio/esp32s3_gpio.c
