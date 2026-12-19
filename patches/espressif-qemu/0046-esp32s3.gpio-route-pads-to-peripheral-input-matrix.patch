@@ -75,13 +75,13 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 +        }
 +    }
 +}
-@@ -453,1 +453,2 @@ static void update_pins(ESP32S3GPIOState *s)
+@@ -453,1 +493,2 @@ static void update_pins(ESP32S3GPIOState *s)
      update_irq(s);
 +    update_input_signals(s);
-@@ -511,1 +511,2 @@
+@@ -511,1 +552,2 @@
          s->func_in_sel[(addr - A_FUNC0_IN_SEL) / 4] = value & 0xFF;
 +        update_input_signals(s);
-@@ -687,1 +687,2 @@
+@@ -687,1 +729,2 @@
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_out, ESP32S3_GPIO_SIG_OUT, ESP32S3_GPIO_SIGNALS);
 +    qdev_init_gpio_out_named(DEVICE(s), s->sig_in_out, ESP32S3_GPIO_SIG_IN, ESP32S3_GPIO_SIGNALS);
 diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
@@ -90,10 +90,10 @@ diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
 @@ -23,1 +23,2 @@
  #pragma once
 +#define ESP32S3_GPIO_SIG_IN "sig-in"
-@@ -52,1 +52,2 @@
+@@ -52,1 +53,2 @@
      qemu_irq pin_out[ESP32S3_GPIO_PINS];
 +    qemu_irq sig_in_out[ESP32S3_GPIO_SIGNALS];  /* Peripheral input matrix levels */
-@@ -65,1 +65,2 @@
+@@ -65,1 +67,2 @@
      uint8_t sig_out[ESP32S3_GPIO_SIGNALS];      /* Peripheral output signals */
 +    uint8_t sig_in_level[ESP32S3_GPIO_SIGNALS]; /* Last resolved input level */
 diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
@@ -104,7 +104,7 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 +#define FUNC_IN_SEL(n)  (GPIO + 0x154 + 4 * (n))
 +#define SIG_IN_SEL      BIT(7)
 +#define FUNC_IN_INV     BIT(6)
-@@ -328,1 +328,58 @@
+@@ -328,1 +331,58 @@
 +static void test_peripheral_input_matrix(void)
 +{
 +    QTestState *qts = qtest_init("-machine esp32s3");
@@ -163,7 +163,7 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 +    qtest_quit(qts);
 +}
  int main(int argc, char **argv)
-@@ -340,1 +340,2 @@
+@@ -340,1 +400,2 @@
 +    qtest_add_func("/esp32s3/gpio/peripheral_input_matrix", test_peripheral_input_matrix);
      return g_test_run();
 
