@@ -13,6 +13,7 @@ patched tree, `tests/qtest/`:
 | `esp32s3-intmatrix-test` | The interrupt matrix's status registers |
 | `esp32s3-gpio-test` | Pins, the GPIO matrix, IO_MUX pulls, interrupts, the logic analyzer (with `la-drive`'s drive and pull wires) |
 | `esp32s3-gpspi-test` | GP-SPI2/3: chip selects, phases, timing, GDMA; the pins from the analyzer's VCD in modes 0 and 3 (CS until TRANS_DONE, every SCLK edge and MOSI bit at 10 MHz) |
+| `esp32s3-exi-host-test` | GP-SPI2 slave mode under a test-side EXI host: full-duplex W0–W15 and GDMA transfers, CS-framed completion, `SLAVE1.DATA_BITLEN`, `TRANS_DONE`, `CMD.USR`, unarmed-slave behavior, INT transitions and wait timeout. Does not emulate GameCube EXI channel arbitration or DMA. |
 | `esp32s3-spi-devices-test` | ILI9341, XPT2046, SD; a display's power domain; noise on its wires |
 | `esp32s3-i2c-test` | I2C0/1: transfers, NACKs, long writes; the pins from the analyzer's VCD with a TMP105 (START, address, ACKs, repeated START, its bytes, NACK, STOP; SCL low and high to the ns) |
 | `esp32s3-i2c-devices-test` | SSD1306, touch, keyboard, MCP23017, buttons and encoders, the ICM-45686 IMU's FIFO and motion; power domains; bus noise; pin glitches |
@@ -38,7 +39,7 @@ for t in esp32s3-intmatrix-test esp32s3-gpio-test esp32s3-gpspi-test esp32s3-spi
          esp32s3-usb-serial-jtag-test esp32s3-brownout-test esp32s3-phy-test \
          esp32s3-lcd-cam-test esp32s3-wifi-test esp32s3-rmt-test esp32s3-mmu-test esp32s3-sdr-test \
          esp32s3-i2spi-test esp32s3-clock-test esp32s3-uart-wire-test esp32s3-ledc-test \
-         esp32s3-uart-rx-timeout-test; do
+         esp32s3-uart-rx-timeout-test esp32s3-exi-host-test; do
   ninja tests/qtest/$t && QTEST_QEMU_BINARY=./qemu-system-xtensa ./tests/qtest/$t
 done
 ```

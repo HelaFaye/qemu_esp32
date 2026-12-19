@@ -1,0 +1,752 @@
+From 8f78c0665d6234d5da840b461f379fbe53b165e3 Mon Sep 17 00:00:00 2001
+From: HelaFaye <dilsha21@gmail.com>
+Date: Tue, 15 Dec 2026 23:25:25 +0000
+Subject: [PATCH 44/44] esp32s3.gpspi: slave mode, and an EXI host to drive it
+
+GP-SPI2 and GP-SPI3 were master-only: CMD.USR with SLAVE.SLAVE_MODE set
+was logged as unimplemented. A GameCube Serial Port 2 device built on an
+ESP32-S3 (AllTheFish) is an SPI slave, so its firmware couldn't run.
+
+Slave mode, as ESP-IDF's spi_slave driver uses it (v5.5 and v6.1): CMD.USR
+arms the controller; a master outside the chip runs a CS-framed transfer
+through esp32s3_gpspi_slave_transfer(). Both directions move, through the
+GDMA (DMA_RX_ENA, DMA_TX_ENA) or W0-W15, whatever USER.USR_MOSI/USR_MISO
+say: those are master phases, which v5.5's slave HAL leaves clear. When CS
+goes high, SLAVE1.DATA_BITLEN takes the bits less one, CMD.USR clears and
+TRANS_DONE is raised with the DMA or buffer done bits. SOFT_RESET disarms.
+Assumptions (not from the TRM): an unarmed slave ignores a transfer and
+the master reads 0xFF; past the TX DMA data the slave sends 0xFF.
+
+esp32s3.exi-host: the GameCube side, driven over a chardev a line at a
+time: xfer HZ HEX (one CS-framed transfer, answered with the slave's
+bytes when CS goes high in virtual time), wait NS, int, waitint L NS and
+time. Answers carry the event's virtual time, which with -icount
+sleep=off can run on while the host reads. INT is a GPIO pin (14 by
+default).
+
+Test: esp32s3-exi-host-test: buffer and GDMA transfers, an unarmed
+slave, wait, INT and waitint.
+---
+ hw/ssi/esp32s3_exi_host.c           | 272 ++++++++++++++++++++++++++++
+ hw/ssi/esp32s3_gpspi.c              | 102 ++++++++++-
+ hw/ssi/meson.build                  |   2 +-
+ include/hw/ssi/esp32s3_gpspi.h      |  10 +
+ tests/qtest/esp32s3-exi-host-test.c | 216 ++++++++++++++++++++++
+ tests/qtest/meson.build             |   2 +-
+ 6 files changed, 594 insertions(+), 10 deletions(-)
+ create mode 100644 hw/ssi/esp32s3_exi_host.c
+ create mode 100644 tests/qtest/esp32s3-exi-host-test.c
+
+diff --git a/hw/ssi/esp32s3_exi_host.c b/hw/ssi/esp32s3_exi_host.c
+new file mode 100644
+index 0000000..49b4471
+--- /dev/null
++++ b/hw/ssi/esp32s3_exi_host.c
+@@ -0,0 +1,272 @@
++/*
++ * An EXI host for the ESP32-S3 GP-SPI slave: the GameCube side of a Serial Port 2 (EXI
++ * channel 2, device 0) device, as a test or simulator drives it. This test host drives
++ * GP-SPI directly; it does not emulate GameCube EXI channel arbitration or DMA.
++ *
++ * The GameCube is always the bus master: it selects the device, clocks bytes in and out at
++ * the EXI clock (SPI mode 0), and watches the device's INT line. This device does that
++ * against one of the chip's GP-SPI controllers in slave mode (esp32s3_gpspi_slave_transfer)
++ * and one GPIO pin as INT, under commands on a character device, one per line:
++ *
++ *   xfer HZ HEX       one CS-framed full-duplex transfer of HEX's bytes at HZ;
++ *                     answers "ok A HEX t=T" when CS goes high again, in virtual time:
++ *                     A is 1 if the slave was armed, HEX what it sent back
++ *   wait NS           answers "ok t=T" after NS ns of virtual time
++ *   int               answers "int L", the INT pin's level now
++ *   waitint L NS      answers "int L t=T" once the pin is at L, or "timeout t=T" after NS ns
++ *   time              answers "time T"
++ *
++ * T is the virtual time in ns when the answer's event happened (CS high, the wait's end, the
++ * INT edge): with -icount sleep=off, virtual time can run on while the host reads.
++ *
++ * Errors answer "err ..." and the next command is read. Only one command runs at a time;
++ * the next line is read when it has answered.
++ *
++ * Properties: chardev; spi (2 or 3, default 2); int-pin (GPIO number, default 14, -1 for
++ * none). INT is read as the pin's level from the GPIO model, so the firmware's drive and
++ * pulls decide it; the console's own pull on its INT input isn't modelled.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "qemu/cutils.h"
++#include "qapi/error.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/qdev-properties-system.h"
++#include "chardev/char-fe.h"
++#include "hw/ssi/esp32s3_gpspi.h"
++#include "hw/gpio/esp32s3_gpio.h"
++
++#define TYPE_ESP32S3_EXI_HOST "esp32s3.exi-host"
++OBJECT_DECLARE_SIMPLE_TYPE(ESP32S3ExiHostState, ESP32S3_EXI_HOST)
++
++#define LINE_MAX_LEN    16384           /* "xfer HZ" and up to ~8 KB of hex */
++#define XFER_MAX        8192
++
++typedef enum { IDLE, XFER, WAIT, WAITINT } Busy;
++
++struct ESP32S3ExiHostState {
++    DeviceState parent_obj;
++
++    CharBackend chr;
++    uint32_t spi;
++    int32_t int_pin;
++
++    ESP32S3GPSPIState *gpspi;
++    ESP32S3GPIOState *gpio;
++    int int_level;
++    qemu_irq int_in;
++
++    char line[LINE_MAX_LEN];
++    size_t line_len;
++    Busy busy;
++    QEMUTimer *timer;
++    int want_level;
++    bool armed;
++    uint8_t *miso;
++    uint32_t n;
++};
++
++static void say(ESP32S3ExiHostState *s, const char *text)
++{
++    qemu_chr_fe_write_all(&s->chr, (const uint8_t *)text, strlen(text));
++}
++
++/* Answer with the event's virtual time */
++static void done(ESP32S3ExiHostState *s, const char *text)
++{
++    g_autofree char *t = g_strdup_printf("%s t=%" PRId64 "\n", text,
++                                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    say(s, t);
++    s->busy = IDLE;
++    timer_del(s->timer);
++    qemu_chr_fe_accept_input(&s->chr);
++}
++
++static void timer_cb(void *opaque)
++{
++    ESP32S3ExiHostState *s = ESP32S3_EXI_HOST(opaque);
++
++    switch (s->busy) {
++    case XFER: {
++        GString *out = g_string_new(s->armed ? "ok 1 " : "ok 0 ");
++        for (uint32_t i = 0; i < s->n; i++) {
++            g_string_append_printf(out, "%02x", s->miso[i]);
++        }
++        g_free(s->miso);
++        s->miso = NULL;
++        done(s, out->str);
++        g_string_free(out, true);
++        break;
++    }
++    case WAIT:
++        done(s, "ok");
++        break;
++    case WAITINT:
++        done(s, "timeout");
++        break;
++    default:
++        break;
++    }
++}
++
++/* The INT pin changed */
++static void int_changed(void *opaque, int n, int level)
++{
++    ESP32S3ExiHostState *s = ESP32S3_EXI_HOST(opaque);
++    s->int_level = level != 0;
++    if (s->busy == WAITINT && s->int_level == s->want_level) {
++        done(s, s->int_level ? "int 1" : "int 0");
++    }
++}
++
++static int hexval(char c)
++{
++    return g_ascii_isxdigit(c) ? g_ascii_xdigit_value(c) : -1;
++}
++
++static void command(ESP32S3ExiHostState *s, char *line)
++{
++    g_auto(GStrv) w = g_strsplit_set(g_strstrip(line), " \t", -1);
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint64_t a = 0, b = 0;
++
++    if (!w[0] || !*w[0]) {
++        return;
++    }
++    if (!strcmp(w[0], "xfer") && w[1] && w[2] && !qemu_strtou64(w[1], NULL, 10, &a) && a) {
++        size_t len = strlen(w[2]);
++        if (len % 2 || len / 2 > XFER_MAX || len == 0) {
++            say(s, "err hex bytes\n");
++            return;
++        }
++        s->n = len / 2;
++        g_autofree uint8_t *mosi = g_malloc(s->n);
++        for (uint32_t i = 0; i < s->n; i++) {
++            int hi = hexval(w[2][2 * i]), lo = hexval(w[2][2 * i + 1]);
++            if (hi < 0 || lo < 0) {
++                say(s, "err hex bytes\n");
++                return;
++            }
++            mosi[i] = hi << 4 | lo;
++        }
++        s->miso = g_malloc(s->n);
++        s->armed = esp32s3_gpspi_slave_transfer(s->gpspi, mosi, s->miso, s->n, a);
++        s->busy = XFER;
++        /* CS high again after the last bit; the slave's TRANS_DONE is due then too */
++        uint64_t ns = muldiv64((uint64_t)s->n * 8, NANOSECONDS_PER_SECOND, a);
++        timer_mod(s->timer, now + MAX(ns, 1) + 1);
++    } else if (!strcmp(w[0], "wait") && w[1] && !qemu_strtou64(w[1], NULL, 10, &a)) {
++        s->busy = WAIT;
++        timer_mod(s->timer, now + MAX(a, 1));
++    } else if (!strcmp(w[0], "int") && !w[1]) {
++        say(s, s->int_level ? "int 1\n" : "int 0\n");
++    } else if (!strcmp(w[0], "waitint") && w[1] && w[2] && !qemu_strtou64(w[1], NULL, 10, &a) &&
++               a <= 1 && !qemu_strtou64(w[2], NULL, 10, &b)) {
++        if (s->int_pin < 0) {
++            say(s, "err no int-pin\n");
++        } else if (s->int_level == (int)a) {
++            g_autofree char *t = g_strdup_printf("int %d t=%" PRId64 "\n", (int)a, now);
++            say(s, t);
++        } else {
++            s->busy = WAITINT;
++            s->want_level = a;
++            timer_mod(s->timer, now + MAX(b, 1));
++        }
++    } else if (!strcmp(w[0], "time") && !w[1]) {
++        g_autofree char *t = g_strdup_printf("time %" PRId64 "\n", now);
++        say(s, t);
++    } else {
++        say(s, "err usage: xfer HZ HEX | wait NS | int | waitint L NS | time\n");
++    }
++}
++
++static int can_receive(void *opaque)
++{
++    ESP32S3ExiHostState *s = ESP32S3_EXI_HOST(opaque);
++    return s->busy == IDLE ? 1 : 0;     /* a byte at a time, so a command waits its turn */
++}
++
++static void receive(void *opaque, const uint8_t *buf, int size)
++{
++    ESP32S3ExiHostState *s = ESP32S3_EXI_HOST(opaque);
++
++    for (int i = 0; i < size; i++) {
++        char c = buf[i];
++        if (c == '\n' || c == '\r') {
++            s->line[s->line_len] = 0;
++            s->line_len = 0;
++            command(s, s->line);
++        } else if (s->line_len < LINE_MAX_LEN - 1) {
++            s->line[s->line_len++] = c;
++        }
++    }
++}
++
++static void esp32s3_exi_host_realize(DeviceState *dev, Error **errp)
++{
++    ESP32S3ExiHostState *s = ESP32S3_EXI_HOST(dev);
++
++    if (s->spi != 2 && s->spi != 3) {
++        error_setg(errp, "spi must be 2 or 3");
++        return;
++    }
++    g_autofree char *path = g_strdup_printf("/machine/soc/spi%u", s->spi);
++    Object *o = object_resolve_path_type(path, TYPE_ESP32S3_GPSPI, NULL);
++    if (!o) {
++        error_setg(errp, "no %s: needs -machine esp32s3", path);
++        return;
++    }
++    s->gpspi = ESP32S3_GPSPI(o);
++    if (s->int_pin >= 0) {
++        o = object_resolve_path_type("/machine/soc/gpio", TYPE_ESP32S3_GPIO, NULL);
++        if (!o || s->int_pin >= ESP32S3_GPIO_PINS) {
++            error_setg(errp, "no GPIO pin %d", s->int_pin);
++            return;
++        }
++        s->gpio = ESP32S3_GPIO(o);
++        s->int_in = qemu_allocate_irq(int_changed, s, 0);
++        esp32s3_gpio_add_listener(s->gpio, s->int_pin, s->int_in);
++    }
++    if (!qemu_chr_fe_backend_connected(&s->chr)) {
++        error_setg(errp, "needs chardev=");
++        return;
++    }
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, timer_cb, s);
++    qemu_chr_fe_set_handlers(&s->chr, can_receive, receive, NULL, NULL, s, NULL, true);
++}
++
++static Property esp32s3_exi_host_properties[] = {
++    DEFINE_PROP_CHR("chardev", ESP32S3ExiHostState, chr),
++    DEFINE_PROP_UINT32("spi", ESP32S3ExiHostState, spi, 2),
++    DEFINE_PROP_INT32("int-pin", ESP32S3ExiHostState, int_pin, 14),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void esp32s3_exi_host_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = esp32s3_exi_host_realize;
++    dc->user_creatable = true;
++    dc->desc = "GameCube EXI host for an ESP32-S3 GP-SPI slave";
++    device_class_set_props(dc, esp32s3_exi_host_properties);
++}
++
++static const TypeInfo esp32s3_exi_host_info = {
++    .name = TYPE_ESP32S3_EXI_HOST,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(ESP32S3ExiHostState),
++    .class_init = esp32s3_exi_host_class_init,
++};
++
++static void esp32s3_exi_host_register_types(void)
++{
++    type_register_static(&esp32s3_exi_host_info);
++}
++
++type_init(esp32s3_exi_host_register_types)
+diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
+index bd4864d..e1d44bf 100644
+--- a/hw/ssi/esp32s3_gpspi.c
++++ b/hw/ssi/esp32s3_gpspi.c
+@@ -15,6 +15,19 @@
+  * the CS setup cycles, only while the logic analyzer records a pin they reach: a fast
+  * clock costs an event a half bit. MOSI isn't driven in dummy and read phases (it keeps
+  * its level); MISO and the quad lines aren't drawn.
++ * Slave mode (SLAVE.SLAVE_MODE), full duplex as ESP-IDF's spi_slave driver uses it: CMD.USR
++ * arms the controller; a master outside the chip then runs a CS-framed transaction through
++ * esp32s3_gpspi_slave_transfer() (an exi-host device, say). Both directions move whatever
++ * USER.USR_MOSI/USR_MISO say (ESP-IDF v5.5 leaves them clear in slave mode, v6.1 sets
++ * them). Received bytes go to the GDMA
++ * (DMA_CONF.DMA_RX_ENA) or W0-W15, bytes to send come from the GDMA (DMA_TX_ENA) or W0-W15,
++ * MSB first unless the bit-order bits say otherwise. When CS goes high, SLAVE1.DATA_BITLEN
++ * takes the bits received less one (what ESP-IDF's spi_slave_hal_store_result() expects of a
++ * complete transfer; short transfers are not checked against the chip), CMD.USR clears and
++ * TRANS_DONE (with the DMA/buffer done bits) is raised.
++ * Assumptions, not from the TRM: a transfer while the slave isn't armed is ignored and the
++ * master reads 0xFF; past the end of the TX DMA data the slave sends 0xFF. The slave's pins
++ * aren't drawn on the logic analyzer.
+  * Register layout: ESP-IDF's soc/esp32s3/register/soc/spi_struct.h and hal/spi_ll.h.
+  *
+  * This program is free software; you can redistribute it and/or modify
+@@ -100,6 +113,9 @@
+ 
+ #define CLK_GATE_MST_CLK_SEL    BIT(2)
+ 
++#define SLAVE_MODE              BIT(26)
++#define SLAVE1_DATA_BITLEN      0x3FFFF
++
+ #define DATE_VALUE              0x2101220
+ #define APB_HZ                  80000000ULL
+ #define XTAL_HZ                 40000000ULL
+@@ -379,16 +395,20 @@ static void transaction_done(void *opaque)
+ {
+     ESP32S3GPSPIState *s = ESP32S3_GPSPI(opaque);
+     uint32_t done = INT_TRANS_DONE;
+-    if (s->user & USER_MOSI) {
++    const bool slave = s->slave & SLAVE_MODE;      /* a slave moves both directions */
++    if (slave || (s->user & USER_MOSI)) {
+         done |= (s->dma_conf & DMA_CONF_TX_ENA) ? INT_WR_DMA_DONE : INT_WR_BUF_DONE;
+     }
+-    if (s->user & USER_MISO) {
++    if (slave || (s->user & USER_MISO)) {
+         done |= (s->dma_conf & DMA_CONF_RX_ENA) ? INT_RD_DMA_DONE : INT_RD_BUF_DONE;
+     }
+     if (s->release_cs) {
+         s->release_cs = false;
+         set_cs(s, false);
+     }
++    if (s->slave & SLAVE_MODE) {
++        s->slave1 = (s->slave1 & ~SLAVE1_DATA_BITLEN) | ((s->slave_bits - 1) & SLAVE1_DATA_BITLEN);
++    }
+     s->cmd &= ~CMD_USR;
+     s->int_raw |= done;
+     update_irq(s);
+@@ -427,6 +447,67 @@ static uint64_t esp32s3_gpspi_read(void *opaque, hwaddr addr, unsigned int size)
+     }
+ }
+ 
++/* ---- Slave mode -------------------------------------------------------------------- */
++
++bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
++                                  uint32_t n, uint64_t hz)
++{
++    memset(miso, 0xFF, n);
++    if (!(s->slave & SLAVE_MODE) || !(s->cmd & CMD_USR) || n == 0) {
++        return false;                   /* not armed: ignored (an assumption, see above) */
++    }
++    const bool tx_dma = s->dma_conf & DMA_CONF_TX_ENA;
++    const bool rx_dma = s->dma_conf & DMA_CONF_RX_ENA;
++    const GdmaPeripheral periph = s->port == 2 ? GDMA_SPI2 : GDMA_SPI3;
++    uint32_t chan;
++
++    /* Both directions, whatever USER.USR_MOSI/USR_MISO say: those are master phases. ESP-IDF
++     * v5.5's slave HAL leaves them clear and v6.1's sets them; both expect full duplex */
++    {
++        if (tx_dma) {
++            if (s->gdma && esp_gdma_get_channel_periph(s->gdma, periph, ESP_GDMA_OUT_IDX, &chan)) {
++                uint32_t have = MIN(esp_gdma_out_chain_length(s->gdma, chan), n);
++                if (have && !esp_gdma_read_channel(s->gdma, chan, miso, have)) {
++                    qemu_log_mask(LOG_GUEST_ERROR, "esp32s3.spi%u: no slave TX DMA data\n", s->port);
++                }
++            }
++        } else {
++            buf_bytes(s, miso, false, MIN(n, sizeof(s->data)));
++            if (n > sizeof(s->data)) {
++                memset(miso + sizeof(s->data), 0xFF, n - sizeof(s->data));
++            }
++        }
++        if (CTRL_WR_BIT_ORDER(s->ctrl)) {
++            for (uint32_t i = 0; i < n; i++) {
++                miso[i] = bitrev8(miso[i]);
++            }
++        }
++    }
++    {
++        g_autofree uint8_t *rx = g_memdup2(mosi, n);
++        if (CTRL_RD_BIT_ORDER(s->ctrl)) {
++            for (uint32_t i = 0; i < n; i++) {
++                rx[i] = bitrev8(rx[i]);
++            }
++        }
++        if (rx_dma) {
++            if (!s->gdma || !esp_gdma_get_channel_periph(s->gdma, periph, ESP_GDMA_IN_IDX, &chan) ||
++                !esp_gdma_write_channel(s->gdma, chan, rx, n)) {
++                qemu_log_mask(LOG_GUEST_ERROR, "esp32s3.spi%u: no slave RX DMA buffer\n", s->port);
++            }
++        } else {
++            store_buf(s, rx, false, MIN(n, sizeof(s->data)));
++        }
++    }
++
++    /* CS goes high once the last bit is in: then TRANS_DONE */
++    s->slave_bits = MIN((uint64_t)n * 8, SLAVE1_DATA_BITLEN + 1);
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint64_t ns = muldiv64((uint64_t)n * 8, NANOSECONDS_PER_SECOND, MAX(hz, 1));
++    timer_mod(s->done_timer, now + MAX(ns, 1));
++    return true;
++}
++
+ static void esp32s3_gpspi_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
+ {
+     ESP32S3GPSPIState *s = ESP32S3_GPSPI(opaque);
+@@ -440,12 +521,10 @@ static void esp32s3_gpspi_write(void *opaque, hwaddr addr, uint64_t value, unsig
+         /* UPDATE (copy the configuration to the SPI clock domain) is done at once */
+         s->cmd = value & ~CMD_UPDATE & ~CMD_USR;
+         if (value & CMD_USR) {
+-            if (s->slave & BIT(26)) {
+-                qemu_log_mask(LOG_UNIMP, "esp32s3.spi%u: slave mode\n", s->port);
+-                return;
+-            }
+             s->cmd |= CMD_USR;
+-            run_transaction(s);
++            if (!(s->slave & SLAVE_MODE)) {
++                run_transaction(s);
++            }                           /* a slave waits for the master (slave_transfer) */
+         }
+         break;
+     case A_ADDR:        s->addr = value; break;
+@@ -474,7 +553,13 @@ static void esp32s3_gpspi_write(void *opaque, hwaddr addr, uint64_t value, unsig
+     case A_DMA_INT_CLR: s->int_raw &= ~value; update_irq(s); break;
+     case A_DMA_INT_RAW: s->int_raw = value & INT_MASK; update_irq(s); break;
+     case A_DMA_INT_SET: s->int_raw |= value & INT_MASK; update_irq(s); break;
+-    case A_SLAVE:       s->slave = value & ~BIT(27); break;    /* SOFT_RESET clears itself */
++    case A_SLAVE:
++        s->slave = value & ~BIT(27);    /* SOFT_RESET clears itself */
++        if (value & BIT(27)) {
++            timer_del(s->done_timer);   /* and abandons a slave transfer under way */
++            s->cmd &= ~CMD_USR;
++        }
++        break;
+     case A_SLAVE1:      s->slave1 = value; break;
+     case A_CLK_GATE:    s->clk_gate = value; break;
+     default:
+@@ -498,6 +583,7 @@ static void esp32s3_gpspi_reset_hold(Object *obj, ResetType type)
+     timer_del(s->done_timer);
+     wire_stop(s);
+     s->release_cs = false;
++    s->slave_bits = 0;
+     s->cmd = s->addr = s->ctrl = 0;
+     s->clock = 0x80003043;              /* Reset values from the TRM */
+     s->user = 0x800000C0;
+diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
+index c254062..7d8ecfc 100644
+--- a/hw/ssi/meson.build
++++ b/hw/ssi/meson.build
+@@ -18,7 +18,7 @@ system_ss.add(when: 'CONFIG_RISCV_ESP32H4', if_true: files('esp32c3_spi.c', 'esp
+ system_ss.add(when: 'CONFIG_RISCV_ESP32P4', if_true: files('esp32c3_spi.c', 'esp32p4_spi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C6', if_true: files('esp32c3_spi.c', 'esp32c6_spi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32H2', if_true: files('esp32c3_spi.c', 'esp32h2_spi.c'))
+-system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_spi.c', 'esp32s3_gpspi.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_spi.c', 'esp32s3_gpspi.c', 'esp32s3_exi_host.c'))
+ system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
+ system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
+ system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
+diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
+index 37a5b84..ff45ec0 100644
+--- a/include/hw/ssi/esp32s3_gpspi.h
++++ b/include/hw/ssi/esp32s3_gpspi.h
+@@ -56,4 +56,14 @@ struct ESP32S3GPSPIState {
+     double wire_t0, wire_half_ns;
+     bool wire_cpol, wire_cpha;
+     bool release_cs;                    /* at the end of the transaction under way */
++    uint32_t slave_bits;                /* slave mode: bits in the transfer under way */
+ };
++
++/*
++ * Slave mode: a master outside the chip runs one CS-framed, full-duplex transfer of n bytes
++ * at hz. mosi is what it sends; miso gets what the slave sends back. TRANS_DONE follows when
++ * the last bit would be in (n * 8 / hz from now). Returns false, with miso all 0xFF, when the
++ * controller isn't an armed slave (SLAVE_MODE and CMD.USR).
++ */
++bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
++                                  uint32_t n, uint64_t hz);
+diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-test.c
+new file mode 100644
+index 0000000..00e46dd
+--- /dev/null
++++ b/tests/qtest/esp32s3-exi-host-test.c
+@@ -0,0 +1,216 @@
++/*
++ * QTest for the ESP32-S3 GP-SPI slave mode and the EXI host (esp32s3.exi-host): the
++ * GameCube side of a Serial Port 2 device, driven over a socket as a simulator would.
++ *
++ * SPI2 is set up as ESP-IDF's spi_slave driver sets it (SLAVE_MODE, full duplex, MOSI and
++ * MISO, CMD.USR to arm), from W0-W15 and through the GDMA; the host clocks a transfer and
++ * gets the slave's bytes back; SLAVE1.DATA_BITLEN, TRANS_DONE and CMD.USR follow. An unarmed
++ * slave is ignored. INT follows a GPIO pin.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "libqtest.h"
++#include <sys/socket.h>
++#include <sys/un.h>
++
++#define SPI2            0x60024000
++#define SPI_CMD         (SPI2 + 0x00)
++#define SPI_USER        (SPI2 + 0x10)
++#define SPI_DMA_CONF    (SPI2 + 0x30)
++#define SPI_INT_ENA     (SPI2 + 0x34)
++#define SPI_INT_CLR     (SPI2 + 0x38)
++#define SPI_INT_RAW     (SPI2 + 0x3C)
++#define SPI_W0          (SPI2 + 0x98)
++#define SPI_SLAVE       (SPI2 + 0xE0)
++#define SPI_SLAVE1      (SPI2 + 0xE4)
++
++#define CMD_USR         BIT(24)
++#define USER_DOUTDIN    BIT(0)
++#define USER_MOSI       BIT(27)
++#define USER_MISO       BIT(28)
++#define TRANS_DONE      BIT(12)
++#define SLAVE_MODE      BIT(26)
++#define SOFT_RESET      BIT(27)
++
++#define GDMA            0x6003F000
++#define GDMA_IN(ch, r)  (GDMA + (ch) * 0xC0 + (r))
++#define GDMA_OUT(ch, r) (GDMA + (ch) * 0xC0 + 0x60 + (r))
++#define LINK            0x20
++#define PERI_SEL        0x48
++#define OUT_LINK_START  BIT(21)
++#define IN_LINK_START   BIT(22)
++
++#define GPIO            0x60004000
++#define GPIO_OUT_W1TS   (GPIO + 0x08)
++#define GPIO_OUT_W1TC   (GPIO + 0x0C)
++#define GPIO_EN_W1TS    (GPIO + 0x24)
++#define INT_PIN         14
++
++typedef struct {
++    QTestState *qts;
++    int fd;
++    char *path;
++} Host;
++
++static Host start(void)
++{
++    Host h;
++    int fd = g_file_open_tmp("esp32s3-exi-XXXXXX.sock", &h.path, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    unlink(h.path);
++    h.qts = qtest_initf("-machine esp32s3 "
++                        "-chardev socket,id=exi,path=%s,server=on,wait=off "
++                        "-device esp32s3.exi-host,chardev=exi,spi=2,int-pin=%d",
++                        h.path, INT_PIN);
++    h.fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    struct sockaddr_un a = { .sun_family = AF_UNIX };
++    g_strlcpy(a.sun_path, h.path, sizeof(a.sun_path));
++    g_assert_cmpint(connect(h.fd, (struct sockaddr *)&a, sizeof(a)), ==, 0);
++    g_assert_cmpint(fcntl(h.fd, F_SETFL, O_NONBLOCK), ==, 0);
++    return h;
++}
++
++static void stop(Host *h)
++{
++    close(h->fd);
++    qtest_quit(h->qts);
++    unlink(h->path);
++    g_free(h->path);
++}
++
++/* Send a command; step virtual time until its one-line answer comes */
++static char *ask(Host *h, const char *cmd)
++{
++    g_autofree char *line = g_strdup_printf("%s\n", cmd);
++    g_assert_cmpint(write(h->fd, line, strlen(line)), ==, strlen(line));
++    GString *in = g_string_new(NULL);
++    for (int tries = 0; tries < 20000; tries++) {
++        char c;
++        ssize_t r = read(h->fd, &c, 1);
++        if (r == 1) {
++            if (c == '\n') {
++                return g_string_free(in, false);
++            }
++            g_string_append_c(in, c);
++            continue;
++        }
++        qtest_clock_step(h->qts, 1000);     /* 1 us; also lets QEMU read the socket */
++        g_usleep(50);
++    }
++    g_assert_not_reached();
++}
++
++/* As spi_slave_hal_init / setup_device: slave mode 0, full duplex, MOSI and MISO */
++static void slave_setup(QTestState *qts)
++{
++    qtest_writel(qts, SPI_SLAVE, SLAVE_MODE | SOFT_RESET);
++    qtest_writel(qts, SPI_USER, USER_DOUTDIN | USER_MOSI | USER_MISO);
++    qtest_writel(qts, SPI_INT_ENA, TRANS_DONE);
++}
++
++static void test_buffer(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    slave_setup(qts);
++    qtest_writel(qts, SPI_W0, 0x44332211);
++    qtest_writel(qts, SPI_W0 + 4, 0x88776655);
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++
++    /* 8 bytes at 27 MHz: the slave's W0-W1 come back, the host's go into W0-W1 */
++    g_autofree char *r = ask(&h, "xfer 27000000 a0a1a2a3a4a5a6a7");
++    g_assert(g_str_has_prefix(r, "ok 1 1122334455667788 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_W0), ==, 0xa3a2a1a0);
++    g_assert_cmphex(qtest_readl(qts, SPI_W0 + 4), ==, 0xa7a6a5a4);
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 63);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, 0);
++
++    /* Not re-armed: the host reads 0xFF, nothing is received */
++    g_autofree char *r2 = ask(&h, "xfer 27000000 b0b1");
++    g_assert(g_str_has_prefix(r2, "ok 0 ffff t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_W0), ==, 0xa3a2a1a0);
++    stop(&h);
++}
++
++/* As ESP-IDF's driver: GDMA channel 0 to SPI2, descriptors for 16 bytes each way */
++static void test_dma(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    const uint32_t tx_desc = 0x3FCA0000, rx_desc = 0x3FCA0010;
++    const uint32_t tx_buf = 0x3FCA0100, rx_buf = 0x3FCA0200;
++    uint8_t tx[16], rx[16];
++    for (int i = 0; i < 16; i++) {
++        tx[i] = 0xC0 + i;
++    }
++    slave_setup(qts);
++    qtest_memwrite(qts, tx_buf, tx, sizeof(tx));
++    qtest_memset(qts, rx_buf, 0xAA, sizeof(rx));
++    qtest_writel(qts, tx_desc, BIT(31) | BIT(30) | (16 << 12) | 16);
++    qtest_writel(qts, tx_desc + 4, tx_buf);
++    qtest_writel(qts, tx_desc + 8, 0);
++    qtest_writel(qts, rx_desc, BIT(31) | (0 << 12) | 16);
++    qtest_writel(qts, rx_desc + 4, rx_buf);
++    qtest_writel(qts, rx_desc + 8, 0);
++    qtest_writel(qts, GDMA_OUT(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_IN(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_OUT(0, LINK), (tx_desc & 0xFFFFF) | OUT_LINK_START);
++    qtest_writel(qts, GDMA_IN(0, LINK), (rx_desc & 0xFFFFF) | IN_LINK_START);
++    qtest_writel(qts, SPI_DMA_CONF, BIT(27) | BIT(28));
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++
++    /* An 8-byte header, as the AllTheFish two-phase protocol's phase A */
++    g_autofree char *r = ask(&h, "xfer 27000000 1000000000400000");
++    g_assert(g_str_has_prefix(r, "ok 1 c0c1c2c3c4c5c6c7 t="));
++    qtest_memread(qts, rx_buf, rx, 8);
++    const uint8_t want[8] = { 0x10, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00 };
++    g_assert_cmpmem(rx, 8, want, 8);
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 63);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    stop(&h);
++}
++
++/* Virtual time passes for "wait"; INT follows the pin */
++static void test_wait_and_int(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    int64_t t0 = qtest_clock_step(qts, 0);
++    g_autofree char *w = ask(&h, "wait 20000");
++    g_assert(g_str_has_prefix(w, "ok t="));
++    g_assert_cmpint(g_ascii_strtoll(w + 5, NULL, 10) - t0, >=, 20000);   /* the answer's time */
++    g_assert_cmpint(qtest_clock_step(qts, 0) - t0, >=, 20000);
++    g_autofree char *tm = ask(&h, "time");
++    g_assert(g_str_has_prefix(tm, "time "));
++
++    qtest_writel(qts, GPIO_EN_W1TS, BIT(INT_PIN));
++    qtest_writel(qts, GPIO_OUT_W1TS, BIT(INT_PIN));
++    g_autofree char *i1 = ask(&h, "int");
++    g_assert_cmpstr(i1, ==, "int 1");
++    qtest_writel(qts, GPIO_OUT_W1TC, BIT(INT_PIN));
++    g_autofree char *i0 = ask(&h, "waitint 0 100000");
++    g_assert(g_str_has_prefix(i0, "int 0 t="));
++    g_autofree char *t = ask(&h, "waitint 1 5000");
++    g_assert(g_str_has_prefix(t, "timeout t="));
++    g_autofree char *e = ask(&h, "xfer 0 00");
++    g_assert(g_str_has_prefix(e, "err"));
++    stop(&h);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/esp32s3/exi-host/buffer", test_buffer);
++    qtest_add_func("/esp32s3/exi-host/dma", test_dma);
++    qtest_add_func("/esp32s3/exi-host/wait-and-int", test_wait_and_int);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 3e95e7e..6777fb5 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -275,7 +275,7 @@ qtests_riscv32 = \
+ qtests_xtensa = \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+-  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-clock-test', 'esp32s3-uart-wire-test', 'esp32s3-uart-rx-timeout-test', 'esp32s3-ledc-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-clock-test', 'esp32s3-uart-wire-test', 'esp32s3-uart-rx-timeout-test', 'esp32s3-ledc-test', 'esp32s3-exi-host-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
+ 
+ qtests_riscv64 = \
+-- 
+2.43.0
+

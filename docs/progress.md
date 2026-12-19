@@ -1,3 +1,40 @@
+## 2026-12-19 — GP-SPI slave mode and test-side EXI host (patch 0044)
+
+Patch 0044 adds ESP32-S3 GP-SPI2/3 slave mode following the ESP-IDF `spi_slave` driver
+(v5.5 and v6.1) and a QEMU-side `esp32s3.exi-host` device for deterministic host-driven
+tests. The host clocks GP-SPI transfers over a chardev and observes the ESP32-S3 GPIO INT
+level in virtual time. It is a **test-side GP-SPI master**, not a GameCube EXI-controller
+model: it does not emulate EXI channel arbitration, channel/device selection, EXI DMA or a
+physical console bus. The real SP2 connector is addressed by Swiss as EXI channel 2/device 0;
+that address is not an input to this QEMU fixture.
+
+The patch also adds `firmware/exi-slave`, an ESP-IDF synthetic two-phase test app: an 8-byte
+header/status exchange, a ready/INT transition, and a patterned 512/1024-byte payload. It is
+not production firmware and does not exercise SDMMC, FAT, Wi-Fi/BBA or a frozen storage
+protocol.
+
+### Verification
+
+- QEMU patch workflow [49673778703](https://github.com/HelaFaye/qemu_esp32/actions/runs/49673778703)
+  passed on the initial feature branch, including patch application, QEMU build and configured
+  qtests including `esp32s3-exi-host-test`.
+- Firmware workflow [49673778545](https://github.com/HelaFaye/qemu_esp32/actions/runs/49673778545)
+  passed the dedicated `exi-slave` job. The overall workflow was red because the unrelated
+  `meshcore-bare` job failed; other jobs, including `exi-slave`, completed successfully.
+- Downstream AllTheFish platform workflow
+  [50470759132](https://github.com/HelaFaye/AllTheFish/actions/runs/50470759132) passed on
+  the exact pinned QEMU revision `4ebff77b4e4cc0c4a48f1fdd8ae4b034028569f8`, with ESP-IDF
+  v6.1.1: 24 synthetic two-phase reads at 27 MHz and 24 at 1 MHz, validating sequence/state,
+  alternating payload sizes, ready-line transitions and full descriptor-length reports.
+
+### Known model boundaries
+
+The model's unarmed-slave response and 0xFF fill beyond TX data are explicit assumptions, not
+claims derived from the ESP32-S3 TRM. QEMU models transfer results and virtual event times, not
+the physical slave's EXI/MISO edge timing. The EXI host's GPIO observation does not model the
+GameCube's own input threshold/pull behavior. No physical 27–32 MHz timing, power, RF, connector
+or GameCube/Swiss compatibility is established.
+
 # QEMU project progress
 
 _Last updated: 2026-12-14 (America/Los_Angeles)_
