@@ -50,7 +50,7 @@ in `BASE`; `build.sh [dir]` fetches it, applies them and builds `qemu-system-xte
 | 0042 | `esp32.uart`: clearing RXFIFO_TOUT with bytes still in the FIFO arms the timeout again. Bytes that came while ESP-IDF's handler drained the FIFO, and whose own timeout fired before its INT_CLR, stayed in the FIFO below the full threshold until more came: gbagate's tunnel lost a message to it under load. `esp32s3-uart-rx-timeout-test` fails without it |
 | 0043 | `esp32s3.sdr` (0040): a test only. The fading's distribution over 300 seeds against the closed form (Rayleigh P(< -10 dB) 0.0952, Rician K = 10 dB P(< -3 dB) 0.0999), the same points radio/'s per-packet fading is tested at |
 | 0044 | `esp32s3.gpspi` (0002): GP-SPI2/3 slave transfers following ESP-IDF `spi_slave` (v5.5/v6.1): `CMD.USR` arms; a CS-framed master transfer moves both directions through GDMA or W0–W15; `SLAVE1.DATA_BITLEN`, `TRANS_DONE` and done bits update on CS deassertion; `SOFT_RESET` disarms. Adds `esp32s3.exi-host`, a test-side GP-SPI master driven over a chardev (`xfer`, `wait`, `int`, `waitint`, `time`) with virtual-time answers. It does not emulate GameCube EXI channel arbitration or DMA. Assumptions: an unarmed slave ignores a transfer and sends 0xFF; bytes beyond TX data are 0xFF. |
-| 0045 | `esp32s3-exi-host-test` follow-up: linked GDMA TX/RX descriptors across buffer boundaries, partial final RX data and descriptor writeback, plus `SOFT_RESET` cancellation of a pending completion and successful re-arm. PR #7 is retargeted to `master` after PR #6 merged at `79ab3c1a`; exact-base QEMU validation pending. Virtual qtest coverage only, not proof of physical CS-abort behavior. |
+| 0045 | `esp32s3-exi-host-test` follow-up: linked GDMA TX/RX descriptors across buffer boundaries, partial final RX data and descriptor writeback, plus `SOFT_RESET` cancellation of a pending completion and successful re-arm. PR #7 is based on `master` at `79ab3c1a`; exact-base CI [50532758027](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532758027) passed patch application, build and all five EXI-host qtests. Virtual qtest coverage only, not proof of physical CS-abort behavior. |
 
 ## 2026-12-19 — PR #7 retargeted to merged master base
 
@@ -60,9 +60,14 @@ is now retargeted from feat/esp32s3-gpspi-slave-exi-host to master; the base SHA
 merge commit above. Its source head remains 961b87a2aef4af36e889a736dbf95d5b27f541de.
 The effective diff contains patch 0045 and its supporting plan/progress/testing/catalogue docs.
 
-The previous stacked-head patch/build/QTest run
-[50517302604](https://github.com/HelaFaye/qemu_esp32/actions/runs/50517302604) passed, but it
-predates the base retarget. A fresh exact-base workflow is required before merge.
+Exact-`master`-base validation is now green:
+- PR workflow [50532758027](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532758027)
+  passed host tools, patch application, QEMU build and all configured QTests; all five EXI-host
+  cases passed.
+- Push QEMU patch workflow [50532752937](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752937),
+  firmware matrix [50532752981](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752981),
+  and legacy ESP-IDF 4.1 [50532752932](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752932)
+  also passed on the same head.
 
 AllTheFish's distinct SP2 downstream check now validates the merged PR #6 revision:
 [platform run 50532005825](https://github.com/HelaFaye/AllTheFish/actions/runs/50532005825)
