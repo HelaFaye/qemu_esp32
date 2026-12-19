@@ -15,10 +15,10 @@ IO_MUX bypass remain unmodeled.
 Add qtests for fan-out, level transitions, inversion, constants, FUN_IE and invalid pads.
 
 ---
- hw/gpio/esp32s3_gpio.c          | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ hw/gpio/esp32s3_gpio.c          | 43 +++++++++++++++++++++++++++++++++++++++++++
  include/hw/gpio/esp32s3_gpio.h |  3 +++
- tests/qtest/esp32s3-gpio-test.c | 62 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 109 insertions(+)
+ tests/qtest/esp32s3-gpio-test.c | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 107 insertions(+)
 
 diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 --- a/hw/gpio/esp32s3_gpio.c
