@@ -74,17 +74,12 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 +        }
 +    }
 +}
-@@ -470,3 +470,4 @@ static void update_pins(ESP32S3GPIOState *s)
-     latch_levels(s);
+@@ -470,1 +470,2 @@ static void update_pins(ESP32S3GPIOState *s)
      update_irq(s);
- }
-+}
-@@ -535,4 +535,5 @@ static void esp32s3_gpio_write
-     if (addr >= A_FUNC0_IN_SEL && addr <= A_FUNC255_IN_SEL) {
++    update_input_signals(s);
+@@ -535,1 +535,2 @@     if (addr >= A_FUNC0_IN_SEL && addr <= A_FUNC255_IN_SEL)
          s->func_in_sel[(addr - A_FUNC0_IN_SEL) / 4] = value & 0xFF;
-         return;
-     }
-+    }
++        update_input_signals(s);
 @@ -690,1 +690,2 @@ static void esp32s3_gpio_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_out, ESP32S3_GPIO_SIG_OUT, ESP32S3_GPIO_SIGNALS);
 +    qdev_init_gpio_out_named(DEVICE(s), s->sig_in_out, ESP32S3_GPIO_SIG_IN, ESP32S3_GPIO_SIGNALS);
@@ -109,7 +104,7 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 +#define SIG_IN_SEL      BIT(7)
 +#define FUNC_IN_INV     BIT(6)
 @@ -320,1 +320,58 @@
- int main(int argc, char **argv)
++static void test_peripheral_input_matrix(void)
 +{
 +    QTestState *qts = qtest_init("-machine esp32s3");
 +
@@ -166,11 +161,10 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 +    g_assert_false(qtest_get_irq(qts, 111));
 +    qtest_quit(qts);
 +}
-+int main(int argc, char **argv)
-@@ -380,2 +380,3 @@
-     qtest_add_func("/esp32s3/gpio/interrupts", test_interrupts);
+ int main(int argc, char **argv)
+@@ -380,1 +380,2 @@
++    qtest_add_func("/esp32s3/gpio/peripheral_input_matrix", test_peripheral_input_matrix);
      return g_test_run();
-+    return g_test_run();
 
 -- 
 2.43.0
