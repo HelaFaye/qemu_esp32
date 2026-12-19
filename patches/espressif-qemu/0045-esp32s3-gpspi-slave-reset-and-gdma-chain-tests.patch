@@ -9,8 +9,8 @@ partial final RX descriptor, the receive descriptor writeback, and recovery
 after SOFT_RESET cancels the pending completion timer.
 
 ---
- tests/qtest/esp32s3-exi-host-test.c | 123 ++++++++++++++++++++++++++++++++++++++++
- 1 file changed, 122 insertions(+), 0 deletions(-)
+ tests/qtest/esp32s3-exi-host-test.c | 554 ++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 338 insertions(+), 216 deletions(-)
 
 diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-test.c
 --- a/tests/qtest/esp32s3-exi-host-test.c
