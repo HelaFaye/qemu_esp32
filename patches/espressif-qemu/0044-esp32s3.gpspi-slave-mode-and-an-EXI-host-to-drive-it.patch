@@ -46,7 +46,6 @@ index 0000000..49b4471
 +/*
 + * An EXI host for the ESP32-S3 GP-SPI slave: the GameCube side of a Serial Port 2 (EXI
 + * channel 2, device 0) device, as a test or simulator drives it. This test host drives
-+ * GP-SPI directly; it does not emulate GameCube EXI channel arbitration or DMA.
 + *
 + * The GameCube is always the bus master: it selects the device, clocks bytes in and out at
 + * the EXI clock (SPI mode 0), and watches the device's INT line. This device does that
