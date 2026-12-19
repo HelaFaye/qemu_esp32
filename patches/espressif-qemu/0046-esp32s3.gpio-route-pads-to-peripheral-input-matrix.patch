@@ -1,0 +1,213 @@
+From 0046000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HelaFaye <hela@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 10:00:00 -0800
+Subject: [PATCH 46/46] esp32s3.gpio: route pads into peripheral input matrix
+
+The GPIO model stored GPIO_FUNCy_IN_SEL_CFG but did not deliver the selected
+pad level to any peripheral input. Add a 256-line sig-in output array and
+resolve the ESP32-S3 selector's six-bit source, invert bit and matrix-enable
+bit whenever a pad or selector changes. Honor FUN_IE and the documented
+constant-high/constant-low sources; reject reserved GPIO numbers.
+
+The GPIO matrix synchronizer/APB-clock sampling and direct IO_MUX bypass
+paths remain unmodelled. This patch exposes the combinational matrix input
+level, not synchronized silicon timing.
+
+Add qtests for pad routing, fan-out, inversion, constant sources, input-enable
+gating and reserved pad selections.
+
+---
+ hw/gpio/esp32s3_gpio.c          | 53 ++++++++++++++++++++++++++++++++++++++++++++++++
+ include/hw/gpio/esp32s3_gpio.h  |  5 +++++
+ tests/qtest/esp32s3-gpio-test.c | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 119 insertions(+)
+
+diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
+--- a/hw/gpio/esp32s3_gpio.c
++++ b/hw/gpio/esp32s3_gpio.c
+@@ -80,6 +80,11 @@
+ #define FUN_PU              BIT(8)
+ #define FUN_IE              BIT(9)
+ #define IOMUX_RESET         (FUN_IE | (2 << 10))     /* Input on, drive strength 2 */
++#define FUNC_IN_SEL(v)      ((v) & 0x3F)
++#define FUNC_IN_INV_SEL     BIT(6)
++#define SIG_IN_SEL          BIT(7)
++#define MATRIX_CONST_ONE    0x38
++#define MATRIX_CONST_ZERO   0x3C
+ 
+ static bool pin_output_enabled(ESP32S3GPIOState *s, int n)
+ {
+@@ -145,6 +150,39 @@ static uint64_t input_value(ESP32S3GPIOState *s)
+     return v;
+ }
+ 
++/* Does a GPIO matrix input selector refer to a real ESP32-S3 pad? */
++static bool matrix_pad_valid(unsigned int n)
++{
++    return n <= 21 || (n >= 26 && n <= 48);
++}
++
++/*
++ * Resolve the GPIO-matrix part of one peripheral input. The ESP32-S3's
++ * FUNCy_IN_SEL_CFG layout is FUNC_SEL[5:0], SIG_IN_INV[6], SIG_IN_SEL[7].
++ * Direct IO_MUX bypass (SIG_IN_SEL=0) is a separate path and is not modelled
++ * here; this output exposes only inputs sourced through the GPIO matrix.
++ */
++static int matrix_input_value(ESP32S3GPIOState *s, uint32_t config,
++                              uint64_t enabled_inputs)
++{
++    unsigned int source = FUNC_IN_SEL(config);
++    int value = 0;
++
++    if (!(config & SIG_IN_SEL)) {
++        return 0;
++    }
++    if (matrix_pad_valid(source)) {
++        value = (enabled_inputs >> source) & 1;
++    } else if (source == MATRIX_CONST_ONE) {
++        value = 1;
++    } else if (source == MATRIX_CONST_ZERO) {
++        value = 0;
++    }
++    return value ^ !!(config & FUNC_IN_INV_SEL);
++}
++
++/* Deliver each configured peripheral input after the GPIO pad levels settle. */
++static void update_input_signals(ESP32S3GPIOState *s)
++{
++    uint64_t enabled_inputs = input_value(s);
++    for (int sig = 0; sig < ESP32S3_GPIO_SIGNALS; sig++) {
++        int value = matrix_input_value(s, s->func_in_sel[sig], enabled_inputs);
++        if (value != s->sig_in_level[sig]) {
++            s->sig_in_level[sig] = value;
++            qemu_set_irq(s->sig_in_out[sig], value);
++        }
++    }
++}
++
+ static uint64_t cpu_int_mask(ESP32S3GPIOState *s, uint32_t which)
+ {
+@@ -360,3 +398,4 @@ static void update_pins(ESP32S3GPIOState *s)
+     latch_levels(s);
+     update_irq(s);
++    update_input_signals(s);
+ }
+@@ -405,4 +444,5 @@ static void esp32s3_gpio_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
+     if (addr >= A_FUNC0_IN_SEL && addr <= A_FUNC255_IN_SEL) {
+         s->func_in_sel[(addr - A_FUNC0_IN_SEL) / 4] = value & 0xFF;
++        update_input_signals(s);
+         return;
+     }
+@@ -555,3 +595,4 @@ static void esp32s3_gpio_init(Object *obj)
+     qdev_init_gpio_out_named(DEVICE(s), s->pin_out, ESP32S3_GPIO_PIN_OUT, PINS);
+     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_out, ESP32S3_GPIO_SIG_OUT, ESP32S3_GPIO_SIGNALS);
++    qdev_init_gpio_out_named(DEVICE(s), s->sig_in_out, ESP32S3_GPIO_SIG_IN, ESP32S3_GPIO_SIGNALS);
+ 
+diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
+--- a/include/hw/gpio/esp32s3_gpio.h
++++ b/include/hw/gpio/esp32s3_gpio.h
+@@ -31,6 +31,7 @@
+ #define ESP32S3_GPIO_PIN_OUT  "pin-out"
+ #define ESP32S3_GPIO_SIG_OUT  "sig-out"
++#define ESP32S3_GPIO_SIG_IN   "sig-in"
+ 
+ typedef struct ESP32S3GPIOState {
+     SysBusDevice parent_obj;
+@@ -41,6 +42,8 @@ typedef struct ESP32S3GPIOState {
+     qemu_irq irq;                               /* ETS_GPIO_INTR_SOURCE */
+     qemu_irq pin_out[ESP32S3_GPIO_PINS];
++    qemu_irq sig_in_out[ESP32S3_GPIO_SIGNALS];  /* Peripheral input matrix levels */
+ 
+     uint32_t strap_mode;
+@@ -52,6 +55,7 @@ typedef struct ESP32S3GPIOState {
+     uint64_t level;                             /* Each pin's current level */
+     uint8_t sig_out[ESP32S3_GPIO_SIGNALS];      /* Peripheral output signals */
++    uint8_t sig_in_level[ESP32S3_GPIO_SIGNALS]; /* Last level sent to each input signal */
+     uint32_t pin[ESP32S3_GPIO_PINS];            /* PINn: interrupt type and enable, driver */
+ 
+diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
+--- a/tests/qtest/esp32s3-gpio-test.c
++++ b/tests/qtest/esp32s3-gpio-test.c
+@@ -28,6 +28,9 @@
+ #define PIN(n)          (GPIO + 0x74 + 4 * (n))
+ #define OUT_SEL(n)      (GPIO + 0x554 + 4 * (n))
++#define FUNC_IN_SEL(n)  (GPIO + 0x154 + 4 * (n))
++#define SIG_IN_SEL      BIT(7)
++#define FUNC_IN_INV     BIT(6)
+ #define DATE            (GPIO + 0x6FC)
+ #define IOMUX(n)        (IO_MUX + 0x04 + 4 * (n))
+@@ -176,6 +179,57 @@ static void test_interrupts(void)
+     qtest_quit(qts);
+ }
+ 
++static void test_peripheral_input_matrix(void)
++{
++    QTestState *qts = qtest_init("-machine esp32s3");
++
++    qtest_irq_intercept_out_named(qts, "/machine/soc/gpio", "sig-in");
++
++    /* One pad can feed several peripheral inputs. */
++    drive(qts, 15, 0);
++    qtest_writel(qts, FUNC_IN_SEL(101), SIG_IN_SEL | 15);
++    qtest_writel(qts, FUNC_IN_SEL(102), SIG_IN_SEL | 15);
++    g_assert_false(qtest_get_irq(qts, 101));
++    g_assert_false(qtest_get_irq(qts, 102));
++    drive(qts, 15, 1);
++    g_assert_true(qtest_get_irq(qts, 101));
++    g_assert_true(qtest_get_irq(qts, 102));
++    drive(qts, 15, 0);
++    g_assert_false(qtest_get_irq(qts, 101));
++    g_assert_false(qtest_get_irq(qts, 102));
++
++    /* Input inversion applies after the pad level is selected. */
++    qtest_writel(qts, FUNC_IN_SEL(103), SIG_IN_SEL | FUNC_IN_INV | 15);
++    g_assert_true(qtest_get_irq(qts, 103));
++    drive(qts, 15, 1);
++    g_assert_false(qtest_get_irq(qts, 103));
++
++    /* Constant sources use the ESP32-S3 GPIO_MATRIX_CONST_* encodings. */
++    qtest_writel(qts, FUNC_IN_SEL(104), SIG_IN_SEL | 0x38);
++    qtest_writel(qts, FUNC_IN_SEL(105), SIG_IN_SEL | 0x3C);
++    qtest_writel(qts, FUNC_IN_SEL(106), SIG_IN_SEL | FUNC_IN_INV | 0x3C);
++    g_assert_true(qtest_get_irq(qts, 104));
++    g_assert_false(qtest_get_irq(qts, 105));
++    g_assert_true(qtest_get_irq(qts, 106));
++
++    /* FUN_IE gates pad-sourced signals; changing it updates the route immediately. */
++    qtest_writel(qts, FUNC_IN_SEL(107), SIG_IN_SEL | 15);
++    g_assert_true(qtest_get_irq(qts, 107));
++    qtest_writel(qts, IOMUX(15), 0);
++    g_assert_false(qtest_get_irq(qts, 107));
++    qtest_writel(qts, IOMUX(15), FUN_IE);
++    g_assert_true(qtest_get_irq(qts, 107));
++
++    /* GPIO22-25 are not bonded ESP32-S3 GPIO matrix pads. */
++    qtest_writel(qts, FUNC_IN_SEL(108), SIG_IN_SEL | 22);
++    g_assert_false(qtest_get_irq(qts, 108));
++
++    /* Pin 48 is a valid matrix source; reserved selector values default low. */
++    drive(qts, 48, 1);
++    qtest_writel(qts, FUNC_IN_SEL(109), SIG_IN_SEL | 48);
++    qtest_writel(qts, FUNC_IN_SEL(110), SIG_IN_SEL | 0x37);
++    g_assert_true(qtest_get_irq(qts, 109));
++    g_assert_false(qtest_get_irq(qts, 110));
++
++    /* SIG_IN_SEL=0 requests direct IO_MUX bypass, which is not yet modelled. */
++    qtest_writel(qts, FUNC_IN_SEL(111), 15);
++    g_assert_false(qtest_get_irq(qts, 111));
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -190,5 +244,6 @@
+     qtest_add_func("/esp32s3/gpio/external_and_pulls", test_external_and_pulls);
+     qtest_add_func("/esp32s3/gpio/matrix", test_matrix);
+     qtest_add_func("/esp32s3/gpio/interrupts", test_interrupts);
++    qtest_add_func("/esp32s3/gpio/peripheral_input_matrix", test_peripheral_input_matrix);
+     return g_test_run();
+ }
+ 
+-- 
+2.43.0
