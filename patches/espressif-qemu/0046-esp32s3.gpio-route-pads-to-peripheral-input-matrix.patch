@@ -16,9 +16,9 @@ Add qtests for fan-out, level transitions, inversion, constants, FUN_IE and inva
 
 ---
  hw/gpio/esp32s3_gpio.c          | 43 +++++++++++++++++++++++++++++++++++++++++++
- include/hw/gpio/esp32s3_gpio.h |  3 +++
+ include/hw/gpio/esp32s3_gpio.h |  2 ++
  tests/qtest/esp32s3-gpio-test.c | 62 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 107 insertions(+)
+ 3 files changed, 106 insertions(+)
 
 diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 --- a/hw/gpio/esp32s3_gpio.c
@@ -80,22 +80,16 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 +        update_input_signals(s);
          return;
      }
-@@ -687,3 +729,4 @@ static void esp32s3_gpio_init(Object *obj)
-     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_out, ESP32S3_GPIO_SIG_OUT, ESP32S3_GPIO_SIGNALS);
-     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_low, ESP32S3_GPIO_SIG_LOW, ESP32S3_GPIO_SIGNALS);
+@@ -689,3 +731,4 @@ static void esp32s3_gpio_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_pin_pull, ESP32S3_GPIO_PIN_PULL, PINS);
-+    qdev_init_gpio_out_named(DEVICE(s), s->sig_in_out, ESP32S3_GPIO_SIG_IN, ESP32S3_GPIO_SIGNALS);
+ 
++    qdev_init_gpio_out_named(DEVICE(s), s->sig_in_out, "sig-in", ESP32S3_GPIO_SIGNALS);
+     s->la_pins = PIN_MASK;
 diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
 --- a/include/hw/gpio/esp32s3_gpio.h
 +++ b/include/hw/gpio/esp32s3_gpio.h
-@@ -42,3 +42,4 @@
- #define ESP32S3_GPIO_SIG_OUT  "sig-out"
- #define ESP32S3_GPIO_SIG_LOW  "sig-low"
- #define ESP32S3_GPIO_PIN_PULL "pin-pull"
-+#define ESP32S3_GPIO_SIG_IN   "sig-in"
-@@ -52,4 +53,5 @@
+@@ -52,3 +52,4 @@
      qemu_irq pin_out[ESP32S3_GPIO_PINS];
- 
 +    qemu_irq sig_in_out[ESP32S3_GPIO_SIGNALS];  /* Peripheral input matrix levels */
  
      uint32_t strap_mode;
