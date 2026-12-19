@@ -77,6 +77,10 @@ for PATCH in "$HERE"/*.patch; do
         if [ -f "$DIR/tests/qtest/esp32s3-gpio-test.c" ]; then
             echo "===== post-previous-patches tests/qtest/esp32s3-gpio-test.c =====" >&2
             nl -ba "$DIR/tests/qtest/esp32s3-gpio-test.c" | sed -n '1,50p;315,350p' >&2
+            echo "===== escaped GPIO patch anchors =====" >&2
+            sed -n '208,219l;453l;511l;689l' "$DIR/hw/gpio/esp32s3_gpio.c" >&2
+            sed -n '23l;44l;52l;65l' "$DIR/include/hw/gpio/esp32s3_gpio.h" >&2
+            sed -n '11l;35l;328l;340l' "$DIR/tests/qtest/esp32s3-gpio-test.c" >&2
         fi
         # Show precisely which hunks reject after aborting the failed mail patch.
         git -C "$DIR" am --abort >/dev/null 2>&1 || true
