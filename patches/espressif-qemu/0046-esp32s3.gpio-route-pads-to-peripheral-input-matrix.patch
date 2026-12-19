@@ -17,10 +17,10 @@ Add qtests for pad routing, fan-out, inversion, constant sources, input-enable
 gating and reserved pad selections.
 
 ---
- hw/gpio/esp32s3_gpio.c          | 53 ++++++++++++++++++++++++++++++++++++++++++++++++
- include/hw/gpio/esp32s3_gpio.h  |  5 +++++
- tests/qtest/esp32s3-gpio-test.c | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 119 insertions(+)
+ hw/gpio/esp32s3_gpio.c          | 52 ++++++++++++++++++++++++++++++++++++++++++++++++++++
+ include/hw/gpio/esp32s3_gpio.h  |  3 +++
+ tests/qtest/esp32s3-gpio-test.c | 62 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 117 insertions(+)
 
 diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 --- a/hw/gpio/esp32s3_gpio.c
@@ -37,7 +37,7 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
  
  static bool pin_output_enabled(ESP32S3GPIOState *s, int n)
  {
-@@ -145,6 +150,39 @@ static uint64_t input_value(ESP32S3GPIOState *s)
+@@ -145,5 +150,49 @@ static uint64_t input_value(ESP32S3GPIOState *s)
      return v;
  }
  
@@ -106,20 +106,20 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
 --- a/include/hw/gpio/esp32s3_gpio.h
 +++ b/include/hw/gpio/esp32s3_gpio.h
-@@ -31,6 +31,7 @@
+@@ -31,5 +31,6 @@
  #define ESP32S3_GPIO_PIN_OUT  "pin-out"
  #define ESP32S3_GPIO_SIG_OUT  "sig-out"
 +#define ESP32S3_GPIO_SIG_IN   "sig-in"
  
  typedef struct ESP32S3GPIOState {
      SysBusDevice parent_obj;
-@@ -41,6 +42,8 @@ typedef struct ESP32S3GPIOState {
+@@ -41,4 +42,5 @@ typedef struct ESP32S3GPIOState {
      qemu_irq irq;                               /* ETS_GPIO_INTR_SOURCE */
      qemu_irq pin_out[ESP32S3_GPIO_PINS];
 +    qemu_irq sig_in_out[ESP32S3_GPIO_SIGNALS];  /* Peripheral input matrix levels */
  
      uint32_t strap_mode;
-@@ -52,6 +55,7 @@ typedef struct ESP32S3GPIOState {
+@@ -52,4 +55,5 @@ typedef struct ESP32S3GPIOState {
      uint64_t level;                             /* Each pin's current level */
      uint8_t sig_out[ESP32S3_GPIO_SIGNALS];      /* Peripheral output signals */
 +    uint8_t sig_in_level[ESP32S3_GPIO_SIGNALS]; /* Last level sent to each input signal */
@@ -128,7 +128,7 @@ diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
 diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 --- a/tests/qtest/esp32s3-gpio-test.c
 +++ b/tests/qtest/esp32s3-gpio-test.c
-@@ -28,6 +28,9 @@
+@@ -28,4 +28,7 @@
  #define PIN(n)          (GPIO + 0x74 + 4 * (n))
  #define OUT_SEL(n)      (GPIO + 0x554 + 4 * (n))
 +#define FUNC_IN_SEL(n)  (GPIO + 0x154 + 4 * (n))
@@ -136,7 +136,7 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 +#define FUNC_IN_INV     BIT(6)
  #define DATE            (GPIO + 0x6FC)
  #define IOMUX(n)        (IO_MUX + 0x04 + 4 * (n))
-@@ -176,6 +179,57 @@ static void test_interrupts(void)
+@@ -176,6 +179,64 @@ static void test_interrupts(void)
      qtest_quit(qts);
  }
  
@@ -201,7 +201,7 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
  int main(int argc, char **argv)
  {
      g_test_init(&argc, &argv, NULL);
-@@ -190,5 +244,6 @@
+@@ -190,6 +244,7 @@
      qtest_add_func("/esp32s3/gpio/external_and_pulls", test_external_and_pulls);
      qtest_add_func("/esp32s3/gpio/matrix", test_matrix);
      qtest_add_func("/esp32s3/gpio/interrupts", test_interrupts);
