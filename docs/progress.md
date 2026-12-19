@@ -22,9 +22,23 @@ synchronizer or direct IO_MUX peripheral input path. It is the substrate for a l
 slave edge state machine; it does not yet make the byte-driven EXI host a pin-level GameCube bus
 model, nor does it produce slave-side SPI waveforms.
 
-At this documentation checkpoint, patch 0046 and its qtest are committed to the stacked branch;
-CI has not yet run on the new patch. Do not treat the matrix input route as passed until the
-full patch/build/qtest workflow succeeds.
+The first PR #8 workflow [50518588690](https://github.com/HelaFaye/qemu_esp32/actions/runs/50518588690)
+failed during `git am` before compilation. Patch 0046 had been authored against the original
+GPIO skeleton, while patch 0002 had already inserted native IO_MUX routing, board-pull and
+listener state; patches 0029 and 0041 had also extended GPIO and its qtests with logic-analyzer
+support. The first patch therefore targeted stale context in all three files.
+
+Patch 0046 was rebuilt against the cumulative state:
+- Its input resolver is inserted at the stable `cpu_int_mask` boundary after `input_value()`.
+- The `sig-in` initialization follows the existing `pin-pull` input added by patch 0002.
+- The GPIO header adds its named signal after the `PIN_PULL` macro and its state fields beside the existing pad/peripheral arrays.
+- The qtest is inserted immediately before the existing logic-analyzer test and registered beside the existing GPIO tests.
+
+The rebased patch has ten hunks; all declared old/new line counts match the hunk bodies. Patch-summary
+statistics now report 107 insertions across the three intended files. The corrected patch is committed
+in [36cb269](https://github.com/HelaFaye/qemu_esp32/commit/36cb2690ba954f4c94a3320f3204d41f8b9892e4).
+A new patch/build/qtest workflow is expected on this head; the first failure is retained and was not
+cancelled or rewritten. Do not mark patch 0046 validated until the second run completes.
 
 ## 2026-12-19 — GP-SPI slave reset and chained-DMA qtests (patch 0045)
 
