@@ -9,8 +9,8 @@ partial final RX descriptor, the receive descriptor writeback, and recovery
 after SOFT_RESET cancels the pending completion timer.
 
 ---
- tests/qtest/esp32s3-exi-host-test.c | 126 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
- 1 file changed, 124 insertions(+), 2 deletions(-)
+ tests/qtest/esp32s3-exi-host-test.c | 129 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 127 insertions(+), 2 deletions(-)
 
 diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-test.c
 --- a/tests/qtest/esp32s3-exi-host-test.c
@@ -48,7 +48,7 @@ diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-
  /* As spi_slave_hal_init / setup_device: slave mode 0, full duplex, MOSI and MISO */
  static void slave_setup(QTestState *qts)
  {
-@@ -179,6 +191,114 @@
+@@ -179,6 +191,117 @@
      stop(&h);
  }
  
@@ -166,7 +166,7 @@ diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-
  /* Virtual time passes for "wait"; INT follows the pin */
  static void test_wait_and_int(void)
  {
-@@ -211,6 +331,8 @@
+@@ -211,6 +334,8 @@
      g_test_init(&argc, &argv, NULL);
      qtest_add_func("/esp32s3/exi-host/buffer", test_buffer);
      qtest_add_func("/esp32s3/exi-host/dma", test_dma);
