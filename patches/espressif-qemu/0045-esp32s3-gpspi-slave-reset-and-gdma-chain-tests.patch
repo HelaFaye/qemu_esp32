@@ -138,9 +138,12 @@ diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-
 +
 +    /* One byte at 1 MHz takes 8 us; reset after 1 us, before TRANS_DONE is due. */
 +    send_command(&h, "xfer 1000000 aa");
++    /* Let QEMU consume the chardev line while virtual time is still frozen. */
++    g_usleep(50);
 +    qtest_clock_step(qts, 1000);
 +    qtest_writel(qts, SPI_SLAVE, SLAVE_MODE | SOFT_RESET);
 +    g_autofree char *r = read_reply(&h);
++    g_test_message("reset during pending transfer reply: %s", r);
 +    g_assert(g_str_has_prefix(r, "ok 1 11 t="));
 +    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, 0);
 +    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, 0);
