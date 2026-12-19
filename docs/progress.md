@@ -22,19 +22,24 @@ implementation at the pinned base in `patches/espressif-qemu/BASE`, not physical
 prefetch or cache-coherency behavior.
 
 The first QEMU PR #7 run [50514441894](https://github.com/HelaFaye/qemu_esp32/actions/runs/50514441894)
-built the 45-patch tree successfully. Host tools and the initial four EXI-host qtests passed,
-including the linked-descriptor transfer. The pending-reset qtest failed its reply-prefix
-assertion; the log did not print the actual reply, so the suspected cause is that the test wrote
-the reset before QEMU had consumed the asynchronous chardev command. Patch 0045 was amended to
-allow a short host scheduling window (50 microseconds) before advancing virtual time, and to
-print the actual host reply in any future failure. The patch hunk counts were corrected in the
-same follow-up.
+built the 45-patch tree successfully. Host tools and the buffer, single-descriptor GDMA, and
+chained-descriptor qtests passed; the pending-reset test failed its reply-prefix assertion.
+The log did not include the host reply. Patch 0045 was amended at
+`df521db2d9de53eccdba7be76a42138a3cb87ecd` to give QEMU a 50-microsecond host scheduling
+window to consume the chardev command before virtual time advances, and to print the actual
+reply if it fails again.
 
-The amended patch is at
-`df521db2d9de53eccdba7be76a42138a3cb87ecd`. Retry workflow
-[50516495342](https://github.com/HelaFaye/qemu_esp32/actions/runs/50516495342) is queued.
-Do not count the reset test as passing until the retry's qtest output confirms both cancellation
-of stale `TRANS_DONE` and successful re-arm.
+The amended-head retry [50516495342](https://github.com/HelaFaye/qemu_esp32/actions/runs/50516495342)
+passed the full patch workflow: host tools, QEMU build, and all configured qtests. In
+`esp32s3-exi-host-test`, all five cases passed: buffer, single-descriptor DMA, chained
+descriptors, pending-reset/re-arm, and wait/INT. The reset test's diagnostic was
+`ok 1 11 t=8001`; it then verified that the cancelled completion did not later raise
+`TRANS_DONE` and that a fresh transfer completed after re-arm. The chardev scheduling window
+is therefore retained. This proves the virtual-model timer/state contract under qtest, not
+physical mid-byte CS abort or silicon timing.
+
+PR #7 is now ready for review, still stacked on PR #6. Merge PR #6 first; then retarget PR #7
+to `master` and rerun the full workflow against the resulting base.
 
 PR #6's previously green CI remains independent and unchanged. The AllTheFish KiCad job now
 passes with 223 stock symbol libraries, 155 stock footprint libraries, all 4 referenced symbol
