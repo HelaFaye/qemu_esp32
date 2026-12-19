@@ -1,47 +1,35 @@
 ## 2026-12-19 — GPIO matrix peripheral input routing (patch 0046)
 
 A third QEMU follow-up is stacked on the reset/GDMA PR #7 branch:
-`feat/esp32s3-gpio-matrix-peripheral-inputs`, based on PR #7 head
-`961b87a2aef4af36e889a736dbf95d5b27f541de`. It adds patch 0046 without changing PRs #6 or #7
-or the downstream AllTheFish QEMU pin.
+`feat/esp32s3-gpio-matrix-peripheral-inputs`, with PR #8 based on PR #7 head
+`961b87a2aef4af36e889a736dbf95d5b27f541de`. PRs #6 and #7 are unchanged and remain open,
+non-draft, and mergeable. The downstream AllTheFish emulator pin remains unchanged.
 
-The existing GPIO model stored `GPIO_FUNCy_IN_SEL_CFG` writes but did not forward resolved
-pad input levels to peripheral input ports. Patch 0046 adds a 256-line named `sig-in` output,
-and resolves the ESP32-S3 input selector layout from ESP-IDF v6.1.1:
-`FUNC_SEL[5:0]`, `SIG_IN_INV[6]`, `SIG_IN_SEL[7]`. Matrix sources include GPIO 0–21 and
-26–48, input-enable (`FUN_IE`) gating, constant high `0x38`, constant low `0x3c`, and
-inversion. Re-evaluation occurs when a pad, IO_MUX input enable or input selector changes.
+Patch 0046 exposes 256 named `sig-in` outputs for ESP32-S3 `GPIO_FUNCy_IN_SEL_CFG`. It
+resolves `FUNC_SEL[5:0]`, `SIG_IN_INV[6]`, `SIG_IN_SEL[7]`, matrix pads GPIO0–21 and
+GPIO26–48, constant high `0x38`, constant low `0x3c`, inversion and IO_MUX `FUN_IE`
+gating. The output is combinational; direct IO_MUX bypass and APB synchronizer/filter timing
+remain out of scope.
 
-The new `esp32s3-gpio-test/peripheral_input_matrix` qtest covers fan-out from one pad to multiple
-peripheral signals, level changes, inversion, constant sources, input-enable disable/re-enable,
-valid GPIO48, reserved GPIO22 and a reserved selector. `SIG_IN_SEL=0` is explicitly treated as
-an unmodeled direct IO_MUX bypass and returns the current model's low default.
+The qtest adds coverage for one pad fanning out to multiple peripheral inputs, input transitions,
+inversion, constants, FUN_IE disable/re-enable, GPIO48, invalid GPIO22 and reserved selectors.
 
-**Known limits:** this patch models combinational GPIO-matrix values, not the TRM's APB-clock
-synchronizer or direct IO_MUX peripheral input path. It is the substrate for a later GP-SPI
-slave edge state machine; it does not yet make the byte-driven EXI host a pin-level GameCube bus
-model, nor does it produce slave-side SPI waveforms.
+**Patch application history (preserve all attempts):**
+- [50518588690](https://github.com/HelaFaye/qemu_esp32/actions/runs/50518588690) failed applying the first draft against the pre-0002 GPIO skeleton.
+- [50519386480](https://github.com/HelaFaye/qemu_esp32/actions/runs/50519386480), [50519410370](https://github.com/HelaFaye/qemu_esp32/actions/runs/50519410370), and [50520469484](https://github.com/HelaFaye/qemu_esp32/actions/runs/50520469484) also failed before QEMU compilation. They exposed stale hunk positions/context in GPIO init, the header and qtest; Python-side validation passed in run 50520469484 (89 passed, 2 skipped), but no QEMU C build or qtests ran. A line-count-valid patch is not proof that its hunks apply.
+- A first stable-context rewrite was committed at [ab4e9d4](https://github.com/HelaFaye/qemu_esp32/commit/ab4e9d44223ea9208c03443662268e3a8dd138d2), then the subsequent patch summary was corrected at [c6eb78a](https://github.com/HelaFaye/qemu_esp32/commit/c6eb78a67736c0c6273775ca315d00481bab20c8).
+- The current patch uses cumulative-series context: full `input_value()` body; `update_irq(s)` tail; the exact `func_in_sel` assignment; the existing `sig-out` GPIO init; `#pragma once` and the existing state fields; `libqtest.h`, `main()` and the existing interrupt test registration. This avoids assumptions about absolute source line numbers.
+- Patch 0046 currently has 10 structurally valid hunks, 107 insertions and zero deletions across the three intended files. This structural check is necessary but not sufficient; the real `git am`/build/qtest run is the gate.
 
-The first PR #8 workflow [50518588690](https://github.com/HelaFaye/qemu_esp32/actions/runs/50518588690)
-failed during `git am` before compilation. Patch 0046 had been authored against the original
-GPIO skeleton, while patch 0002 had already inserted native IO_MUX routing, board-pull and
-listener state; patches 0029 and 0041 had also extended GPIO and its qtests with logic-analyzer
-support. The first patch therefore targeted stale context in all three files.
+Current PR-head workflows on `c6eb78a67736c0c6273775ca315d00481bab20c8`:
+- [50527248978](https://github.com/HelaFaye/qemu_esp32/actions/runs/50527248978) — Espressif QEMU patch application/build/qtests, in progress.
+- [50527245265](https://github.com/HelaFaye/qemu_esp32/actions/runs/50527245265) — Espressif QEMU workflow, in progress.
+- [50527245263](https://github.com/HelaFaye/qemu_esp32/actions/runs/50527245263) — Firmware in QEMU, in progress.
+- [50527245319](https://github.com/HelaFaye/qemu_esp32/actions/runs/50527245319) — legacy ESP-IDF 4.1 examples, in progress.
+Older runs on `ab4e9d4` are still running; none were cancelled. PR #8 remains a draft and must not be marked ready until the current 46-patch series applies, builds and passes all configured qtests.
 
-Patch 0046 was rebuilt against the cumulative state:
-- Its input resolver is inserted at the stable `cpu_int_mask` boundary after `input_value()`.
-- The `sig-in` initialization follows the existing `pin-pull` input added by patch 0002.
-- The GPIO header adds its named signal after the `PIN_PULL` macro and its state fields beside the existing pad/peripheral arrays.
-- The qtest is inserted immediately before the existing logic-analyzer test and registered beside the existing GPIO tests.
+**Known limits:** patch 0046 only exposes combinational input-matrix levels. It does not implement APB sampling/synchronizer delays, direct IO_MUX peripheral input paths, a GP-SPI slave bit/edge state machine, or slave-side SCLK/MOSI/MISO/CS waveforms. The test-side EXI host remains a byte-framed GP-SPI master, not a GameCube EXI controller. No silicon timing or board-level qualification is implied.
 
-The rebased patch has ten hunks; all declared old/new line counts match the hunk bodies. Patch-summary
-statistics now report 107 insertions across the three intended files. The corrected patch is committed
-in [36cb269](https://github.com/HelaFaye/qemu_esp32/commit/36cb2690ba954f4c94a3320f3204d41f8b9892e4).
-The corrected-head patch/build/qtest workflow
-[50519386480](https://github.com/HelaFaye/qemu_esp32/actions/runs/50519386480) is queued on
-patch commit `36cb2690ba954f4c94a3320f3204d41f8b9892e4`. The original failed run is retained
-and was not cancelled or rewritten. Do not mark patch 0046 validated until this second run
-completes successfully.
 
 ## 2026-12-19 — GP-SPI slave reset and chained-DMA qtests (patch 0045)
 
