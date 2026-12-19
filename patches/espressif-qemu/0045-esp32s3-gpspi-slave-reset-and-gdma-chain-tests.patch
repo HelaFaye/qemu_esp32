@@ -1,0 +1,575 @@
+From 0045000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: HelaFaye <hela@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:00:00 -0800
+Subject: [PATCH 45/45] esp32s3.gpspi: test reset recovery and GDMA chains
+
+The slave qtest used one descriptor per direction and did not cover a reset
+while TRANS_DONE was pending. Exercise linked TX/RX descriptor traversal, a
+partial final RX descriptor, the receive descriptor writeback, and recovery
+after SOFT_RESET cancels the pending completion timer.
+
+---
+ tests/qtest/esp32s3-exi-host-test.c | 123 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 122 insertions(+), 0 deletions(-)
+
+diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-test.c
+--- a/tests/qtest/esp32s3-exi-host-test.c
++++ b/tests/qtest/esp32s3-exi-host-test.c
+@@ -1,216 +1,338 @@
+-/*
+- * QTest for the ESP32-S3 GP-SPI slave mode and the EXI host (esp32s3.exi-host): the
+- * GameCube side of a Serial Port 2 device, driven over a socket as a simulator would.
+- *
+- * SPI2 is set up as ESP-IDF's spi_slave driver sets it (SLAVE_MODE, full duplex, MOSI and
+- * MISO, CMD.USR to arm), from W0-W15 and through the GDMA; the host clocks a transfer and
+- * gets the slave's bytes back; SLAVE1.DATA_BITLEN, TRANS_DONE and CMD.USR follow. An unarmed
+- * slave is ignored. INT follows a GPIO pin.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 or
+- * (at your option) any later version.
+- */
+-
+-#include "qemu/osdep.h"
+-#include "qemu/bitops.h"
+-#include "libqtest.h"
+-#include <sys/socket.h>
+-#include <sys/un.h>
+-
+-#define SPI2            0x60024000
+-#define SPI_CMD         (SPI2 + 0x00)
+-#define SPI_USER        (SPI2 + 0x10)
+-#define SPI_DMA_CONF    (SPI2 + 0x30)
+-#define SPI_INT_ENA     (SPI2 + 0x34)
+-#define SPI_INT_CLR     (SPI2 + 0x38)
+-#define SPI_INT_RAW     (SPI2 + 0x3C)
+-#define SPI_W0          (SPI2 + 0x98)
+-#define SPI_SLAVE       (SPI2 + 0xE0)
+-#define SPI_SLAVE1      (SPI2 + 0xE4)
+-
+-#define CMD_USR         BIT(24)
+-#define USER_DOUTDIN    BIT(0)
+-#define USER_MOSI       BIT(27)
+-#define USER_MISO       BIT(28)
+-#define TRANS_DONE      BIT(12)
+-#define SLAVE_MODE      BIT(26)
+-#define SOFT_RESET      BIT(27)
+-
+-#define GDMA            0x6003F000
+-#define GDMA_IN(ch, r)  (GDMA + (ch) * 0xC0 + (r))
+-#define GDMA_OUT(ch, r) (GDMA + (ch) * 0xC0 + 0x60 + (r))
+-#define LINK            0x20
+-#define PERI_SEL        0x48
+-#define OUT_LINK_START  BIT(21)
+-#define IN_LINK_START   BIT(22)
+-
+-#define GPIO            0x60004000
+-#define GPIO_OUT_W1TS   (GPIO + 0x08)
+-#define GPIO_OUT_W1TC   (GPIO + 0x0C)
+-#define GPIO_EN_W1TS    (GPIO + 0x24)
+-#define INT_PIN         14
+-
+-typedef struct {
+-    QTestState *qts;
+-    int fd;
+-    char *path;
+-} Host;
+-
+-static Host start(void)
+-{
+-    Host h;
+-    int fd = g_file_open_tmp("esp32s3-exi-XXXXXX.sock", &h.path, NULL);
+-    g_assert(fd >= 0);
+-    close(fd);
+-    unlink(h.path);
+-    h.qts = qtest_initf("-machine esp32s3 "
+-                        "-chardev socket,id=exi,path=%s,server=on,wait=off "
+-                        "-device esp32s3.exi-host,chardev=exi,spi=2,int-pin=%d",
+-                        h.path, INT_PIN);
+-    h.fd = socket(AF_UNIX, SOCK_STREAM, 0);
+-    struct sockaddr_un a = { .sun_family = AF_UNIX };
+-    g_strlcpy(a.sun_path, h.path, sizeof(a.sun_path));
+-    g_assert_cmpint(connect(h.fd, (struct sockaddr *)&a, sizeof(a)), ==, 0);
+-    g_assert_cmpint(fcntl(h.fd, F_SETFL, O_NONBLOCK), ==, 0);
+-    return h;
+-}
+-
+-static void stop(Host *h)
+-{
+-    close(h->fd);
+-    qtest_quit(h->qts);
+-    unlink(h->path);
+-    g_free(h->path);
+-}
+-
+-/* Send a command; step virtual time until its one-line answer comes */
+-static char *ask(Host *h, const char *cmd)
+-{
+-    g_autofree char *line = g_strdup_printf("%s\n", cmd);
+-    g_assert_cmpint(write(h->fd, line, strlen(line)), ==, strlen(line));
+-    GString *in = g_string_new(NULL);
+-    for (int tries = 0; tries < 20000; tries++) {
+-        char c;
+-        ssize_t r = read(h->fd, &c, 1);
+-        if (r == 1) {
+-            if (c == '\n') {
+-                return g_string_free(in, false);
+-            }
+-            g_string_append_c(in, c);
+-            continue;
+-        }
+-        qtest_clock_step(h->qts, 1000);     /* 1 us; also lets QEMU read the socket */
+-        g_usleep(50);
+-    }
+-    g_assert_not_reached();
+-}
+-
+-/* As spi_slave_hal_init / setup_device: slave mode 0, full duplex, MOSI and MISO */
+-static void slave_setup(QTestState *qts)
+-{
+-    qtest_writel(qts, SPI_SLAVE, SLAVE_MODE | SOFT_RESET);
+-    qtest_writel(qts, SPI_USER, USER_DOUTDIN | USER_MOSI | USER_MISO);
+-    qtest_writel(qts, SPI_INT_ENA, TRANS_DONE);
+-}
+-
+-static void test_buffer(void)
+-{
+-    Host h = start();
+-    QTestState *qts = h.qts;
+-    slave_setup(qts);
+-    qtest_writel(qts, SPI_W0, 0x44332211);
+-    qtest_writel(qts, SPI_W0 + 4, 0x88776655);
+-    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
+-    qtest_writel(qts, SPI_CMD, CMD_USR);
+-
+-    /* 8 bytes at 27 MHz: the slave's W0-W1 come back, the host's go into W0-W1 */
+-    g_autofree char *r = ask(&h, "xfer 27000000 a0a1a2a3a4a5a6a7");
+-    g_assert(g_str_has_prefix(r, "ok 1 1122334455667788 t="));
+-    g_assert_cmphex(qtest_readl(qts, SPI_W0), ==, 0xa3a2a1a0);
+-    g_assert_cmphex(qtest_readl(qts, SPI_W0 + 4), ==, 0xa7a6a5a4);
+-    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 63);
+-    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
+-    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, 0);
+-
+-    /* Not re-armed: the host reads 0xFF, nothing is received */
+-    g_autofree char *r2 = ask(&h, "xfer 27000000 b0b1");
+-    g_assert(g_str_has_prefix(r2, "ok 0 ffff t="));
+-    g_assert_cmphex(qtest_readl(qts, SPI_W0), ==, 0xa3a2a1a0);
+-    stop(&h);
+-}
+-
+-/* As ESP-IDF's driver: GDMA channel 0 to SPI2, descriptors for 16 bytes each way */
+-static void test_dma(void)
+-{
+-    Host h = start();
+-    QTestState *qts = h.qts;
+-    const uint32_t tx_desc = 0x3FCA0000, rx_desc = 0x3FCA0010;
+-    const uint32_t tx_buf = 0x3FCA0100, rx_buf = 0x3FCA0200;
+-    uint8_t tx[16], rx[16];
+-    for (int i = 0; i < 16; i++) {
+-        tx[i] = 0xC0 + i;
+-    }
+-    slave_setup(qts);
+-    qtest_memwrite(qts, tx_buf, tx, sizeof(tx));
+-    qtest_memset(qts, rx_buf, 0xAA, sizeof(rx));
+-    qtest_writel(qts, tx_desc, BIT(31) | BIT(30) | (16 << 12) | 16);
+-    qtest_writel(qts, tx_desc + 4, tx_buf);
+-    qtest_writel(qts, tx_desc + 8, 0);
+-    qtest_writel(qts, rx_desc, BIT(31) | (0 << 12) | 16);
+-    qtest_writel(qts, rx_desc + 4, rx_buf);
+-    qtest_writel(qts, rx_desc + 8, 0);
+-    qtest_writel(qts, GDMA_OUT(0, PERI_SEL), 0);
+-    qtest_writel(qts, GDMA_IN(0, PERI_SEL), 0);
+-    qtest_writel(qts, GDMA_OUT(0, LINK), (tx_desc & 0xFFFFF) | OUT_LINK_START);
+-    qtest_writel(qts, GDMA_IN(0, LINK), (rx_desc & 0xFFFFF) | IN_LINK_START);
+-    qtest_writel(qts, SPI_DMA_CONF, BIT(27) | BIT(28));
+-    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
+-    qtest_writel(qts, SPI_CMD, CMD_USR);
+-
+-    /* An 8-byte header, as the AllTheFish two-phase protocol's phase A */
+-    g_autofree char *r = ask(&h, "xfer 27000000 1000000000400000");
+-    g_assert(g_str_has_prefix(r, "ok 1 c0c1c2c3c4c5c6c7 t="));
+-    qtest_memread(qts, rx_buf, rx, 8);
+-    const uint8_t want[8] = { 0x10, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00 };
+-    g_assert_cmpmem(rx, 8, want, 8);
+-    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 63);
+-    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
+-    stop(&h);
+-}
+-
+-/* Virtual time passes for "wait"; INT follows the pin */
+-static void test_wait_and_int(void)
+-{
+-    Host h = start();
+-    QTestState *qts = h.qts;
+-    int64_t t0 = qtest_clock_step(qts, 0);
+-    g_autofree char *w = ask(&h, "wait 20000");
+-    g_assert(g_str_has_prefix(w, "ok t="));
+-    g_assert_cmpint(g_ascii_strtoll(w + 5, NULL, 10) - t0, >=, 20000);   /* the answer's time */
+-    g_assert_cmpint(qtest_clock_step(qts, 0) - t0, >=, 20000);
+-    g_autofree char *tm = ask(&h, "time");
+-    g_assert(g_str_has_prefix(tm, "time "));
+-
+-    qtest_writel(qts, GPIO_EN_W1TS, BIT(INT_PIN));
+-    qtest_writel(qts, GPIO_OUT_W1TS, BIT(INT_PIN));
+-    g_autofree char *i1 = ask(&h, "int");
+-    g_assert_cmpstr(i1, ==, "int 1");
+-    qtest_writel(qts, GPIO_OUT_W1TC, BIT(INT_PIN));
+-    g_autofree char *i0 = ask(&h, "waitint 0 100000");
+-    g_assert(g_str_has_prefix(i0, "int 0 t="));
+-    g_autofree char *t = ask(&h, "waitint 1 5000");
+-    g_assert(g_str_has_prefix(t, "timeout t="));
+-    g_autofree char *e = ask(&h, "xfer 0 00");
+-    g_assert(g_str_has_prefix(e, "err"));
+-    stop(&h);
+-}
+-
+-int main(int argc, char **argv)
+-{
+-    g_test_init(&argc, &argv, NULL);
+-    qtest_add_func("/esp32s3/exi-host/buffer", test_buffer);
+-    qtest_add_func("/esp32s3/exi-host/dma", test_dma);
+-    qtest_add_func("/esp32s3/exi-host/wait-and-int", test_wait_and_int);
+-    return g_test_run();
+-}
++/*
++ * QTest for the ESP32-S3 GP-SPI slave mode and the EXI host (esp32s3.exi-host): the
++ * GameCube side of a Serial Port 2 device, driven over a socket as a simulator would.
++ *
++ * SPI2 is set up as ESP-IDF's spi_slave driver sets it (SLAVE_MODE, full duplex, MOSI and
++ * MISO, CMD.USR to arm), from W0-W15 and through the GDMA; the host clocks a transfer and
++ * gets the slave's bytes back; SLAVE1.DATA_BITLEN, TRANS_DONE and CMD.USR follow. An unarmed
++ * slave is ignored. INT follows a GPIO pin.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "libqtest.h"
++#include <sys/socket.h>
++#include <sys/un.h>
++
++#define SPI2            0x60024000
++#define SPI_CMD         (SPI2 + 0x00)
++#define SPI_USER        (SPI2 + 0x10)
++#define SPI_DMA_CONF    (SPI2 + 0x30)
++#define SPI_INT_ENA     (SPI2 + 0x34)
++#define SPI_INT_CLR     (SPI2 + 0x38)
++#define SPI_INT_RAW     (SPI2 + 0x3C)
++#define SPI_W0          (SPI2 + 0x98)
++#define SPI_SLAVE       (SPI2 + 0xE0)
++#define SPI_SLAVE1      (SPI2 + 0xE4)
++
++#define CMD_USR         BIT(24)
++#define USER_DOUTDIN    BIT(0)
++#define USER_MOSI       BIT(27)
++#define USER_MISO       BIT(28)
++#define TRANS_DONE      BIT(12)
++#define SLAVE_MODE      BIT(26)
++#define SOFT_RESET      BIT(27)
++
++#define GDMA            0x6003F000
++#define GDMA_IN(ch, r)  (GDMA + (ch) * 0xC0 + (r))
++#define GDMA_OUT(ch, r) (GDMA + (ch) * 0xC0 + 0x60 + (r))
++#define LINK            0x20
++#define PERI_SEL        0x48
++#define OUT_LINK_START  BIT(21)
++#define IN_LINK_START   BIT(22)
++
++#define GPIO            0x60004000
++#define GPIO_OUT_W1TS   (GPIO + 0x08)
++#define GPIO_OUT_W1TC   (GPIO + 0x0C)
++#define GPIO_EN_W1TS    (GPIO + 0x24)
++#define INT_PIN         14
++
++typedef struct {
++    QTestState *qts;
++    int fd;
++    char *path;
++} Host;
++
++static Host start(void)
++{
++    Host h;
++    int fd = g_file_open_tmp("esp32s3-exi-XXXXXX.sock", &h.path, NULL);
++    g_assert(fd >= 0);
++    close(fd);
++    unlink(h.path);
++    h.qts = qtest_initf("-machine esp32s3 "
++                        "-chardev socket,id=exi,path=%s,server=on,wait=off "
++                        "-device esp32s3.exi-host,chardev=exi,spi=2,int-pin=%d",
++                        h.path, INT_PIN);
++    h.fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    struct sockaddr_un a = { .sun_family = AF_UNIX };
++    g_strlcpy(a.sun_path, h.path, sizeof(a.sun_path));
++    g_assert_cmpint(connect(h.fd, (struct sockaddr *)&a, sizeof(a)), ==, 0);
++    g_assert_cmpint(fcntl(h.fd, F_SETFL, O_NONBLOCK), ==, 0);
++    return h;
++}
++
++static void stop(Host *h)
++{
++    close(h->fd);
++    qtest_quit(h->qts);
++    unlink(h->path);
++    g_free(h->path);
++}
++
++/* Send one command to the EXI host without waiting for its timer. */
++static void send_command(Host *h, const char *cmd)
++{
++    g_autofree char *line = g_strdup_printf("%s\n", cmd);
++    g_assert_cmpint(write(h->fd, line, strlen(line)), ==, strlen(line));
++}
++
++/* Step virtual time until the host sends its one-line answer. */
++static char *read_reply(Host *h)
++{
++    GString *in = g_string_new(NULL);
++    for (int tries = 0; tries < 20000; tries++) {
++        char c;
++        ssize_t r = read(h->fd, &c, 1);
++        if (r == 1) {
++            if (c == '\n') {
++                return g_string_free(in, false);
++            }
++            g_string_append_c(in, c);
++            continue;
++        }
++        qtest_clock_step(h->qts, 1000);     /* 1 us; also lets QEMU read the socket */
++        g_usleep(50);
++    }
++    g_assert_not_reached();
++}
++
++/* Send a command and step virtual time until its one-line answer comes. */
++static char *ask(Host *h, const char *cmd)
++{
++    send_command(h, cmd);
++    return read_reply(h);
++}
++
++/* As spi_slave_hal_init / setup_device: slave mode 0, full duplex, MOSI and MISO */
++static void slave_setup(QTestState *qts)
++{
++    qtest_writel(qts, SPI_SLAVE, SLAVE_MODE | SOFT_RESET);
++    qtest_writel(qts, SPI_USER, USER_DOUTDIN | USER_MOSI | USER_MISO);
++    qtest_writel(qts, SPI_INT_ENA, TRANS_DONE);
++}
++
++static void test_buffer(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    slave_setup(qts);
++    qtest_writel(qts, SPI_W0, 0x44332211);
++    qtest_writel(qts, SPI_W0 + 4, 0x88776655);
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++
++    /* 8 bytes at 27 MHz: the slave's W0-W1 come back, the host's go into W0-W1 */
++    g_autofree char *r = ask(&h, "xfer 27000000 a0a1a2a3a4a5a6a7");
++    g_assert(g_str_has_prefix(r, "ok 1 1122334455667788 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_W0), ==, 0xa3a2a1a0);
++    g_assert_cmphex(qtest_readl(qts, SPI_W0 + 4), ==, 0xa7a6a5a4);
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 63);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, 0);
++
++    /* Not re-armed: the host reads 0xFF, nothing is received */
++    g_autofree char *r2 = ask(&h, "xfer 27000000 b0b1");
++    g_assert(g_str_has_prefix(r2, "ok 0 ffff t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_W0), ==, 0xa3a2a1a0);
++    stop(&h);
++}
++
++/* As ESP-IDF's driver: GDMA channel 0 to SPI2, descriptors for 16 bytes each way */
++static void test_dma(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    const uint32_t tx_desc = 0x3FCA0000, rx_desc = 0x3FCA0010;
++    const uint32_t tx_buf = 0x3FCA0100, rx_buf = 0x3FCA0200;
++    uint8_t tx[16], rx[16];
++    for (int i = 0; i < 16; i++) {
++        tx[i] = 0xC0 + i;
++    }
++    slave_setup(qts);
++    qtest_memwrite(qts, tx_buf, tx, sizeof(tx));
++    qtest_memset(qts, rx_buf, 0xAA, sizeof(rx));
++    qtest_writel(qts, tx_desc, BIT(31) | BIT(30) | (16 << 12) | 16);
++    qtest_writel(qts, tx_desc + 4, tx_buf);
++    qtest_writel(qts, tx_desc + 8, 0);
++    qtest_writel(qts, rx_desc, BIT(31) | (0 << 12) | 16);
++    qtest_writel(qts, rx_desc + 4, rx_buf);
++    qtest_writel(qts, rx_desc + 8, 0);
++    qtest_writel(qts, GDMA_OUT(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_IN(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_OUT(0, LINK), (tx_desc & 0xFFFFF) | OUT_LINK_START);
++    qtest_writel(qts, GDMA_IN(0, LINK), (rx_desc & 0xFFFFF) | IN_LINK_START);
++    qtest_writel(qts, SPI_DMA_CONF, BIT(27) | BIT(28));
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++
++    /* An 8-byte header, as the AllTheFish two-phase protocol's phase A */
++    g_autofree char *r = ask(&h, "xfer 27000000 1000000000400000");
++    g_assert(g_str_has_prefix(r, "ok 1 c0c1c2c3c4c5c6c7 t="));
++    qtest_memread(qts, rx_buf, rx, 8);
++    const uint8_t want[8] = { 0x10, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00 };
++    g_assert_cmpmem(rx, 8, want, 8);
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 63);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    stop(&h);
++}
++
++/* Two linked descriptors in each direction; RX ends part-way through its last buffer. */
++static void test_dma_chained_descriptors(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    const uint32_t tx_desc0 = 0x3FCA0000, tx_desc1 = 0x3FCA0010;
++    const uint32_t rx_desc0 = 0x3FCA0020, rx_desc1 = 0x3FCA0030;
++    const uint32_t tx_buf0 = 0x3FCA0100, tx_buf1 = 0x3FCA0110;
++    const uint32_t rx_buf0 = 0x3FCA0200, rx_buf1 = 0x3FCA0210;
++    const uint8_t tx0[3] = { 0x40, 0x41, 0x42 };
++    const uint8_t tx1[5] = { 0x50, 0x51, 0x52, 0x53, 0x54 };
++    const uint8_t mosi[8] = { 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17 };
++    const uint8_t rx_init0[5] = { 0xAA, 0xAA, 0xAA, 0xAA, 0xAA };
++    const uint8_t rx_init1[11] = {
++        0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB
++    };
++    uint8_t got0[5], got1[11];
++
++    slave_setup(qts);
++    qtest_memwrite(qts, tx_buf0, tx0, sizeof(tx0));
++    qtest_memwrite(qts, tx_buf1, tx1, sizeof(tx1));
++    qtest_memwrite(qts, rx_buf0, rx_init0, sizeof(rx_init0));
++    qtest_memwrite(qts, rx_buf1, rx_init1, sizeof(rx_init1));
++
++    /* TX descriptor lengths are 3 + 5 bytes; the second descriptor terminates the chain. */
++    qtest_writel(qts, tx_desc0, BIT(31) | (3 << 12) | 3);
++    qtest_writel(qts, tx_desc0 + 4, tx_buf0);
++    qtest_writel(qts, tx_desc0 + 8, tx_desc1);
++    qtest_writel(qts, tx_desc1, BIT(31) | BIT(30) | (5 << 12) | 5);
++    qtest_writel(qts, tx_desc1 + 4, tx_buf1);
++    qtest_writel(qts, tx_desc1 + 8, 0);
++
++    /* RX has five bytes in descriptor 0 and eleven in descriptor 1; only three fit in 1. */
++    qtest_writel(qts, rx_desc0, BIT(31) | 5);
++    qtest_writel(qts, rx_desc0 + 4, rx_buf0);
++    qtest_writel(qts, rx_desc0 + 8, rx_desc1);
++    qtest_writel(qts, rx_desc1, BIT(31) | 11);
++    qtest_writel(qts, rx_desc1 + 4, rx_buf1);
++    qtest_writel(qts, rx_desc1 + 8, 0);
++
++    qtest_writel(qts, GDMA_OUT(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_IN(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_OUT(0, LINK), (tx_desc0 & 0xFFFFF) | OUT_LINK_START);
++    qtest_writel(qts, GDMA_IN(0, LINK), (rx_desc0 & 0xFFFFF) | IN_LINK_START);
++    qtest_writel(qts, SPI_DMA_CONF, BIT(27) | BIT(28));
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++
++    g_autofree char *r = ask(&h, "xfer 27000000 1011121314151617");
++    g_assert(g_str_has_prefix(r, "ok 1 4041425051525354 t="));
++    qtest_memread(qts, rx_buf0, got0, sizeof(got0));
++    qtest_memread(qts, rx_buf1, got1, sizeof(got1));
++    g_assert_cmpmem(got0, sizeof(got0), mosi, sizeof(got0));
++    g_assert_cmpmem(got1, 3, mosi + sizeof(got0), 3);
++    for (size_t i = 3; i < sizeof(got1); i++) {
++        g_assert_cmphex(got1[i], ==, 0xBB);
++    }
++
++    uint32_t rx0_config = qtest_readl(qts, rx_desc0);
++    uint32_t rx1_config = qtest_readl(qts, rx_desc1);
++    g_assert_cmphex(rx0_config & 0xFFF, ==, 5);
++    g_assert_cmphex((rx0_config >> 12) & 0xFFF, ==, 5);
++    g_assert_cmphex(rx0_config & BIT(31), ==, 0);
++    g_assert_cmphex(rx0_config & BIT(30), ==, 0);
++    g_assert_cmphex(rx1_config & 0xFFF, ==, 11);
++    g_assert_cmphex((rx1_config >> 12) & 0xFFF, ==, 3);
++    g_assert_cmphex(rx1_config & BIT(31), ==, 0);
++    g_assert_cmphex(rx1_config & BIT(30), ==, BIT(30));
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 63);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, 0);
++    stop(&h);
++}
++
++/* SOFT_RESET cancels GP-SPI completion but does not cancel the test host's own CS timer. */
++static void test_soft_reset_pending_transfer(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    slave_setup(qts);
++    qtest_writel(qts, SPI_W0, 0x44332211);
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++
++    /* One byte at 1 MHz takes 8 us; reset after 1 us, before TRANS_DONE is due. */
++    send_command(&h, "xfer 1000000 aa");
++    qtest_clock_step(qts, 1000);
++    qtest_writel(qts, SPI_SLAVE, SLAVE_MODE | SOFT_RESET);
++    g_autofree char *r = read_reply(&h);
++    g_assert(g_str_has_prefix(r, "ok 1 11 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, 0);
++
++    /* Pass the old completion deadline; the cancelled timer must not raise TRANS_DONE. */
++    qtest_clock_step(qts, 20000);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, 0);
++
++    /* The same controller can be armed and complete a fresh transfer after reset. */
++    qtest_writel(qts, SPI_W0, 0x66554433);
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++    g_autofree char *r2 = ask(&h, "xfer 1000000 aabb");
++    g_assert(g_str_has_prefix(r2, "ok 1 3344 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    stop(&h);
++}
++
++/* Virtual time passes for "wait"; INT follows the pin */
++static void test_wait_and_int(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    int64_t t0 = qtest_clock_step(qts, 0);
++    g_autofree char *w = ask(&h, "wait 20000");
++    g_assert(g_str_has_prefix(w, "ok t="));
++    g_assert_cmpint(g_ascii_strtoll(w + 5, NULL, 10) - t0, >=, 20000);   /* the answer's time */
++    g_assert_cmpint(qtest_clock_step(qts, 0) - t0, >=, 20000);
++    g_autofree char *tm = ask(&h, "time");
++    g_assert(g_str_has_prefix(tm, "time "));
++
++    qtest_writel(qts, GPIO_EN_W1TS, BIT(INT_PIN));
++    qtest_writel(qts, GPIO_OUT_W1TS, BIT(INT_PIN));
++    g_autofree char *i1 = ask(&h, "int");
++    g_assert_cmpstr(i1, ==, "int 1");
++    qtest_writel(qts, GPIO_OUT_W1TC, BIT(INT_PIN));
++    g_autofree char *i0 = ask(&h, "waitint 0 100000");
++    g_assert(g_str_has_prefix(i0, "int 0 t="));
++    g_autofree char *t = ask(&h, "waitint 1 5000");
++    g_assert(g_str_has_prefix(t, "timeout t="));
++    g_autofree char *e = ask(&h, "xfer 0 00");
++    g_assert(g_str_has_prefix(e, "err"));
++    stop(&h);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/esp32s3/exi-host/buffer", test_buffer);
++    qtest_add_func("/esp32s3/exi-host/dma", test_dma);
++    qtest_add_func("/esp32s3/exi-host/dma-chained-descriptors", test_dma_chained_descriptors);
++    qtest_add_func("/esp32s3/exi-host/soft-reset-pending-transfer", test_soft_reset_pending_transfer);
++    qtest_add_func("/esp32s3/exi-host/wait-and-int", test_wait_and_int);
++    return g_test_run();
++}
+
+-- 
+2.43.0
