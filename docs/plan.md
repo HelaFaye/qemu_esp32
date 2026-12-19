@@ -48,6 +48,22 @@ The authoritative device test remains `esp32s3-i2spi-test`, which now includes a
 fan-hub READY test. CI evidence and remaining boundaries are tracked in
 [`progress.md](progress.md).
 
+## 2.6 ESP32-S3 GP-SPI slave transport
+
+Patch 0044 adds a low-level GP-SPI2/3 slave model and a test-side host. This is distinct
+from the application-level I2SPI fan-hub protocol in section 2.5: it models one CS-framed
+full-duplex SPI transfer into or out of the ESP32-S3, not a queued application endpoint.
+
+| Item | State | Done when |
+|---|---|---|
+| GP-SPI slave register/buffer/GDMA path and test-side EXI host (patch 0044) | Implemented; initial QEMU and firmware CI passed | Real ESP-IDF slave firmware runs the synthetic two-phase exchange against the model; current coverage and limits are in `docs/progress.md`. |
+| Linked GDMA descriptor boundaries, partial RX descriptor writeback, reset during pending completion and re-arm (patch 0045) | In review, stacked on qemu_esp32 PR #6; CI pending | Qtests cover chained TX/RX descriptors, data continuity across boundaries, receive lengths/ownership/EOF writeback, reset cancellation of the pending GP-SPI completion, and a successful following transfer. |
+| GP-SPI slave pin waveforms (SCLK, MOSI, MISO, CS) | To do | Emit slave-side edges into the logic analyzer and compare an actual ESP32-S3 capture; do not infer edge timing from byte-level qtests. |
+
+**Boundary:** the EXI host remains a test-side GP-SPI master, not a GameCube EXI controller.
+These qtests establish emulator state/descriptor behavior only. They do not validate the
+GameCube bus, electrical idle/drive behavior, EXI address/arbitration/DMA or silicon timing.
+
 ## 3. ESP-SDR: the radio as a software-defined radio
 
 The ESP32's receiver can hand its raw ADC samples to the CPU through a debug "dump
