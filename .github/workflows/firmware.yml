@@ -139,6 +139,41 @@ jobs:
           name: gpio-validate-emulated
           path: ${{ runner.temp }}/gpv/run
 
+  exi-slave:
+    # The GP-SPI slave model (patch 0044) under ESP-IDF's spi_slave driver: a GameCube
+    # Serial Port 2 device's two-phase reads, clocked by the EXI host (firmware/exi-slave)
+    needs: qemu
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v5.5.6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq libglib2.0-0 libpixman-1-0 libgcrypt20 libslirp0 >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: qemu-xtensa
+          path: ${{ runner.temp }}/qemu
+      - name: Build
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          firmware/exi-slave/build.sh "$RUNNER_TEMP/exi"
+      - name: Two-phase reads through the EXI host
+        shell: bash
+        env:
+          QEMU_XTENSA: ${{ runner.temp }}/qemu/qemu-system-xtensa
+          QEMU_BIOS: ${{ runner.temp }}/qemu/bios
+        run: |
+          chmod +x "$QEMU_XTENSA"
+          python3 firmware/exi-slave/check.py "$RUNNER_TEMP/exi/flash.bin" "$RUNNER_TEMP/exi/run" --icount 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exi-slave
+          path: ${{ runner.temp }}/exi/run
+
   gbagate:
     needs: qemu
     runs-on: ubuntu-24.04
