@@ -1,3 +1,42 @@
+## 2026-12-19 — PR #7 exact-master-base CI passed
+
+PR [#6](https://github.com/HelaFaye/qemu_esp32/pull/6) is merged at
+`79ab3c1a3189337cf761bd5d4b4d9ea1d86e10ff`. PR
+[#7](https://github.com/HelaFaye/qemu_esp32/pull/7) has been retargeted to `master`, with
+base SHA exactly `79ab3c1a3189337cf761bd5d4b4d9ea1d86e10ff`. Current branch head:
+`4de6eac613e000b8c51843bf173e8c3251933de4`.
+
+The PR effective diff is limited to:
+- patch 0045, adding chained TX/RX GDMA descriptor and pending-reset/re-arm qtests;
+- `docs/plan.md`, `docs/progress.md`, `docs/testing.md`, and the patch catalogue.
+
+All current-head workflows passed:
+- PR Espressif patch/build/QTests [50532758027](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532758027).
+- Push Espressif patch/build/QTests [50532752937](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752937).
+- Firmware in QEMU [50532752981](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752981).
+- Legacy ESP-IDF 4.1 examples [50532752932](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752932).
+
+The exact-base QTest log confirms all five EXI-host cases: buffer, single-descriptor DMA,
+chained descriptors, pending-reset/re-arm and wait/INT. The current reset diagnostic and
+assertions prove that the GP-SPI completion timer is cancelled, no stale `TRANS_DONE` arrives
+after the old deadline, and a subsequent transfer succeeds. The test host's separate virtual
+CS timer still completes; this is not a physical mid-byte CS-abort test.
+
+AllTheFish's exact PR #6 downstream integration [50532005825](https://github.com/HelaFaye/AllTheFish/actions/runs/50532005825)
+also passed 24 synthetic two-phase reads at each of 27 MHz and 1 MHz using the exact QEMU PR #6
+merge SHA. Keep the AllTheFish pin on that #6 SHA until PR #7 merges and the exact resulting
+master SHA passes the downstream fixture.
+
+PR #7 is now eligible for integration review/merge. It has no submitted reviews or open review
+threads; no merge has been performed in this update. Its advertised 8 KiB EXI-host command
+limit still exceeds the 16,384-byte line buffer once command text is included. The current
+AllTheFish fixture is at most 1 KiB; track a focused bound fix before relying on the full
+advertised maximum.
+
+The results remain emulator-only. No physical SPI edge timing, CS-abort, GameCube EXI
+arbitration/DMA, silicon GDMA prefetch/cache behavior, or board electrical qualification
+is established.
+
 ## 2026-12-19 — GP-SPI slave reset and chained-DMA qtests (patch 0045)
 
 A follow-up is stacked on qemu_esp32 PR #6, using branch
