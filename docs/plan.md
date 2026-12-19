@@ -58,6 +58,7 @@ full-duplex SPI transfer into or out of the ESP32-S3, not a queued application e
 |---|---|---|
 | GP-SPI slave register/buffer/GDMA path and test-side EXI host (patch 0044) | Implemented; initial QEMU and firmware CI passed | Real ESP-IDF slave firmware runs the synthetic two-phase exchange against the model; current coverage and limits are in `docs/progress.md`. |
 | Linked GDMA descriptor boundaries, partial RX descriptor writeback, reset during pending completion and re-arm (patch 0045) | **QEMU CI passed; PR #7 ready for review, stacked on PR #6** | Qtests cover chained TX/RX descriptors, data continuity across boundaries, receive lengths/ownership/EOF writeback, reset cancellation of the pending GP-SPI completion, and a successful following transfer. Run [50516495342](https://github.com/HelaFaye/qemu_esp32/actions/runs/50516495342) passed. Merge PR #6 first, then retarget PR #7 to master and revalidate. |
+| GPIO-matrix peripheral input routing (patch 0046) | Implemented in QEMU PR #8; CI pending | Every matrix input selector resolves pad level, input enable, inversion, constants, fan-out and invalid pad values to a `sig-in` peripheral input. Direct IO_MUX bypass and APB synchronizer timing remain separate gaps. |
 | GP-SPI slave pin waveforms (SCLK, MOSI, MISO, CS) | To do | Emit slave-side edges into the logic analyzer and compare an actual ESP32-S3 capture; do not infer edge timing from byte-level qtests. |
 
 **Boundary:** the EXI host remains a test-side GP-SPI master, not a GameCube EXI controller.
