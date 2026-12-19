@@ -1,3 +1,34 @@
+## 2026-12-19 — GP-SPI slave reset and chained-DMA qtests (patch 0045)
+
+A follow-up is stacked on qemu_esp32 PR #6, using branch
+`test/esp32s3-gpspi-reset-gdma-chains` based on PR #6 head
+`3a6d59fecc08c2dccb43605c591b084c81f8aa09`. It does not change PR #6 or the AllTheFish
+emulator pins.
+
+Patch 0045 extends `esp32s3-exi-host-test` with two regression cases:
+
+- Two linked TX descriptors (3 + 5 bytes) and two linked RX descriptors (5 + 11 byte
+  capacities) transfer an 8-byte frame across both boundaries. The last RX descriptor is
+  intentionally partial; the test checks copied bytes, untouched tail sentinel bytes,
+  descriptor lengths, owner clear and EOF writeback.
+- A one-byte transfer at 1 MHz is started, then `SOFT_RESET` is applied before the GP-SPI
+  completion deadline. The test verifies no stale `TRANS_DONE` appears after that deadline,
+  then re-arms the controller and verifies a fresh transfer completes.
+
+The pending-reset case cancels the **GP-SPI completion timer**; the independent test-host
+timer still completes the virtual CS interval and returns the byte. It is not a physical
+mid-byte CS-abort test. The descriptor test exercises the Espressif QEMU GDMA linked-list
+implementation at the pinned base in `patches/espressif-qemu/BASE`, not physical DMA
+prefetch or cache-coherency behavior.
+
+At this checkpoint the code and documentation are committed to the stacked branch, but the
+new patch has not yet been applied by QEMU CI. Do not treat these tests as passed until the
+45-patch build and qtest workflow succeeds. PR #6's previously green CI remains independent
+and unchanged. The AllTheFish board and platform workflows on head `0a30dc9` were still
+queued at last check; leave them running and do not update
+`firmware/sp2-exi/qemu_esp32.commit` until PR #6 is merged and its exact merge SHA passes
+the downstream fixture.
+
 ## 2026-12-19 — GP-SPI slave mode and test-side EXI host (patch 0044)
 
 Patch 0044 adds ESP32-S3 GP-SPI2/3 slave mode following the ESP-IDF `spi_slave` driver
