@@ -1,3 +1,31 @@
+## 2026-12-19 — GPIO matrix peripheral input routing (patch 0046)
+
+A third QEMU follow-up is stacked on the reset/GDMA PR #7 branch:
+`feat/esp32s3-gpio-matrix-peripheral-inputs`, based on PR #7 head
+`961b87a2aef4af36e889a736dbf95d5b27f541de`. It adds patch 0046 without changing PRs #6 or #7
+or the downstream AllTheFish QEMU pin.
+
+The existing GPIO model stored `GPIO_FUNCy_IN_SEL_CFG` writes but did not forward resolved
+pad input levels to peripheral input ports. Patch 0046 adds a 256-line named `sig-in` output,
+and resolves the ESP32-S3 input selector layout from ESP-IDF v6.1.1:
+`FUNC_SEL[5:0]`, `SIG_IN_INV[6]`, `SIG_IN_SEL[7]`. Matrix sources include GPIO 0–21 and
+26–48, input-enable (`FUN_IE`) gating, constant high `0x38`, constant low `0x3c`, and
+inversion. Re-evaluation occurs when a pad, IO_MUX input enable or input selector changes.
+
+The new `esp32s3-gpio-test/peripheral_input_matrix` qtest covers fan-out from one pad to multiple
+peripheral signals, level changes, inversion, constant sources, input-enable disable/re-enable,
+valid GPIO48, reserved GPIO22 and a reserved selector. `SIG_IN_SEL=0` is explicitly treated as
+an unmodeled direct IO_MUX bypass and returns the current model's low default.
+
+**Known limits:** this patch models combinational GPIO-matrix values, not the TRM's APB-clock
+synchronizer or direct IO_MUX peripheral input path. It is the substrate for a later GP-SPI
+slave edge state machine; it does not yet make the byte-driven EXI host a pin-level GameCube bus
+model, nor does it produce slave-side SPI waveforms.
+
+At this documentation checkpoint, patch 0046 and its qtest are committed to the stacked branch;
+CI has not yet run on the new patch. Do not treat the matrix input route as passed until the
+full patch/build/qtest workflow succeeds.
+
 ## 2026-12-19 — GP-SPI slave reset and chained-DMA qtests (patch 0045)
 
 A follow-up is stacked on qemu_esp32 PR #6, using branch
