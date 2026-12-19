@@ -81,15 +81,15 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 @@ -511,1 +552,2 @@
          s->func_in_sel[(addr - A_FUNC0_IN_SEL) / 4] = value & 0xFF;
 +        update_input_signals(s);
-@@ -687,1 +729,2 @@
-     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_out, ESP32S3_GPIO_SIG_OUT, ESP32S3_GPIO_SIGNALS);
+@@ -689,1 +731,2 @@
+     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_pin_pull, ESP32S3_GPIO_PIN_PULL, PINS);
 +    qdev_init_gpio_out_named(DEVICE(s), s->sig_in_out, ESP32S3_GPIO_SIG_IN, ESP32S3_GPIO_SIGNALS);
 diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
 --- a/include/hw/gpio/esp32s3_gpio.h
 +++ b/include/hw/gpio/esp32s3_gpio.h
-@@ -23,1 +23,2 @@
- #pragma once
-+#define ESP32S3_GPIO_SIG_IN "sig-in"
+@@ -44,1 +44,2 @@
+ #define ESP32S3_GPIO_PIN_PULL "pin-pull"
++#define ESP32S3_GPIO_SIG_IN   "sig-in"
 @@ -52,1 +53,2 @@
      qemu_irq pin_out[ESP32S3_GPIO_PINS];
 +    qemu_irq sig_in_out[ESP32S3_GPIO_SIGNALS];  /* Peripheral input matrix levels */
@@ -99,8 +99,8 @@ diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
 diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 --- a/tests/qtest/esp32s3-gpio-test.c
 +++ b/tests/qtest/esp32s3-gpio-test.c
-@@ -11,1 +11,4 @@
- #include "libqtest.h"
+@@ -35,1 +35,4 @@
+ #define OUT_SEL(n)      (GPIO + 0x554 + 4 * (n))
 +#define FUNC_IN_SEL(n)  (GPIO + 0x154 + 4 * (n))
 +#define SIG_IN_SEL      BIT(7)
 +#define FUNC_IN_INV     BIT(6)
