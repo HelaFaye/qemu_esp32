@@ -3,10 +3,9 @@
 PR #8 is a **draft stacked follow-up** on [qemu_esp32 PR #7](https://github.com/HelaFaye/qemu_esp32/pull/7),
 which is itself stacked on PR #6. Branch: `feat/esp32s3-gpio-matrix-peripheral-inputs`.
 Code patch commit: `4e1e37b03f876f1c931520c2fb71f415da90cc55`; latest documentation head:
-`2c3be5c2fb2da993d8d0dba9bb17e26290719de7`; base PR #7 head:
+`8af3a0083825f3c2ee95af91116dc05f680d3c8f`; base PR #7 head:
 `961b87a2aef4af36e889a736dbf95d5b27f541de`. PRs #6 and #7 remain open, non-draft and
-mergeable, with their previously recorded green CI. No PR has been merged and the AllTheFish
-downstream emulator pin is unchanged.
+mergeable. No PR has been merged and the AllTheFish downstream emulator pin is unchanged.
 
 Patch 0046 exposes 256 named `sig-in` outputs for ESP32-S3 `GPIO_FUNCy_IN_SEL_CFG`.
 It resolves `FUNC_SEL[5:0]`, `SIG_IN_INV[6]`, `SIG_IN_SEL[7]`, matrix pads GPIO0–21 and
@@ -35,22 +34,22 @@ disable/re-enable, GPIO48, unbonded GPIO22 and reserved selector values.
   `ok 9 /xtensa/esp32s3/gpio/peripheral_input_matrix`; all five EXI-host tests passed
   (buffer, single-descriptor DMA, chained descriptors, pending-reset/re-arm, wait/INT).
   Reset reply in this run: `ok 1 11 t=9001`.
-- The same patch/build/QTest workflow on documentation head
-  [50529397605](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529397605) **passed**.
-
-**Companion checks (not yet all complete):**
-- Firmware in QEMU [50529153900](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529153900)
-  on code head `4e1e37b`: QEMU, EXI-slave, T-Display-S3, Wi-Fi-start, T-Deck, MeshCore-bare,
-  GPIO-validation jobs passed; `gbagate` and `fault-injection` remained in progress at last check.
-- Legacy ESP-IDF 4.1 examples [50529393561](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529393561)
-  passed on documentation head `d6479179`.
-- Latest documentation head `2c3be5c2` has fresh checks still active:
-  [patch/build/qtests 50529739695](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529739695),
-  [firmware in QEMU 50529735092](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529735092),
-  [Espressif QEMU build/test 50529735096](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529735096),
-  and [legacy ESP-IDF 4.1 50529735075](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529735075).
-  None has been cancelled. Keep PR #8 a draft until these current-head companion checks finish and
-  the results are reviewed.
+- The same patch/build/QTest workflow on documentation heads
+  [50529397605](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529397605) and the
+  later branch head are part of the current PR head validation chain; 50529397605 completed green.
+- Legacy ESP-IDF 4.1 run [50529393561](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529393561)
+  passed on head `d6479179`.
+- Firmware in QEMU on code head `4e1e37b`, run
+  [50529153900](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529153900), had the QEMU,
+  EXI-slave, T-Display-S3, Wi-Fi-start, T-Deck, MeshCore-bare and GPIO-validation jobs passed;
+  `gbagate` and `fault-injection` were in progress at last poll.
+- On current PR/doc head `8af3a0083825f3c2ee95af91116dc05f680d3c8f`, fresh checks are active:
+  [patch/build/QTests 50530053134](https://github.com/HelaFaye/qemu_esp32/actions/runs/50530053134),
+  [Espressif build/test 50530045660](https://github.com/HelaFaye/qemu_esp32/actions/runs/50530045660),
+  [firmware in QEMU 50530045680](https://github.com/HelaFaye/qemu_esp32/actions/runs/50530045680),
+  and [legacy ESP-IDF 4.1 50530046066](https://github.com/HelaFaye/qemu_esp32/actions/runs/50530046066).
+  Do not cancel these jobs; this is the current-head validation.
+- PR #8 stays a draft until these current-head companion checks finish and the results are reviewed.
 
 **Known limits:** patch 0046 models combinational GPIO-matrix input levels only. It does not
 implement APB sampling/synchronizer delays, direct IO_MUX peripheral input paths, a GP-SPI slave
