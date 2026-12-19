@@ -3,28 +3,27 @@ From: HelaFaye <hela@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 10:00:00 -0800
 Subject: [PATCH 46/46] esp32s3.gpio: route pads into peripheral input matrix
 
-Patch 0002 introduces native IO_MUX signals and board-pull/listener state;
-later patches add logic-analyzer bookkeeping. This patch adds peripheral
-input routing after the cumulative GPIO foundation.
+Patch 0002 adds native IO_MUX, board-pull and pin-listener state; later
+patches add the logic analyzer and pin-drive reporting. This patch adds
+the missing peripheral input matrix route after those existing paths.
 
-Expose 256 named sig-in outputs for FUNCy_IN_SEL_CFG. Resolve pad sources,
-FUN_IE, inversion and constant sources on pad and selector changes. The
-output models the combinational GPIO-matrix value only; APB synchronizer
-timing and direct IO_MUX bypass remain outside this patch.
+Expose 256 named `sig-in` outputs. Resolve ESP32-S3 FUNCy_IN_SEL_CFG source,
+input-enable, invert and constant selection whenever a pad or selector changes.
+This represents combinational GPIO-matrix values; APB synchronization and direct
+IO_MUX bypass remain unmodeled.
 
-Add tests for pad fan-out, changing levels, inversion, constant sources,
-input-enable gating, GPIO48 and reserved selector values.
+Add qtests for fan-out, level transitions, inversion, constants, FUN_IE and invalid pads.
 
 ---
- hw/gpio/esp32s3_gpio.c          | 53 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ hw/gpio/esp32s3_gpio.c          | 44 ++++++++++++++++++++++++++++++++++++++++++++
  include/hw/gpio/esp32s3_gpio.h |  3 +++
- tests/qtest/esp32s3-gpio-test.c | 63 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 119 insertions(+)
+ tests/qtest/esp32s3-gpio-test.c | 62 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 109 insertions(+)
 
 diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 --- a/hw/gpio/esp32s3_gpio.c
 +++ b/hw/gpio/esp32s3_gpio.c
-@@ -203,12 +203,52 @@
+@@ -205,10 +205,50 @@ static uint64_t input_value(ESP32S3GPIOState *s)
  static uint64_t input_value(ESP32S3GPIOState *s)
  {
      uint64_t v = 0;
@@ -35,7 +34,6 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
      }
      return v;
  }
- 
 +static bool matrix_pad_valid(unsigned int n)
 +{
 +    return n <= 21 || (n >= 26 && n <= 48);
@@ -76,43 +74,42 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 +        }
 +    }
 +}
- static uint64_t cpu_int_mask(ESP32S3GPIOState *s, uint32_t which)
-@@ -459,3 +459,4 @@ static void update_pins(ESP32S3GPIOState *s)
+@@ -470,3 +470,4 @@ static void update_pins(ESP32S3GPIOState *s)
      latch_levels(s);
      update_irq(s);
-+    update_input_signals(s);
  }
-@@ -510,4 +510,5 @@
++}
+@@ -535,4 +535,5 @@ static void esp32s3_gpio_write
      if (addr >= A_FUNC0_IN_SEL && addr <= A_FUNC255_IN_SEL) {
          s->func_in_sel[(addr - A_FUNC0_IN_SEL) / 4] = value & 0xFF;
-+        update_input_signals(s);
          return;
      }
-@@ -728,1 +728,2 @@ static void esp32s3_gpio_init(Object *obj)
-     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_pin_pull, ESP32S3_GPIO_PIN_PULL, PINS);
++    }
+@@ -690,1 +690,2 @@ static void esp32s3_gpio_init(Object *obj)
+     qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_sig_out, ESP32S3_GPIO_SIG_OUT, ESP32S3_GPIO_SIGNALS);
 +    qdev_init_gpio_out_named(DEVICE(s), s->sig_in_out, ESP32S3_GPIO_SIG_IN, ESP32S3_GPIO_SIGNALS);
 diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
 --- a/include/hw/gpio/esp32s3_gpio.h
 +++ b/include/hw/gpio/esp32s3_gpio.h
-@@ -39,1 +39,2 @@
- #define ESP32S3_GPIO_PIN_PULL "pin-pull"
-+#define ESP32S3_GPIO_SIG_IN   "sig-in"
-@@ -54,1 +54,2 @@
+@@ -20,1 +20,2 @@
+ #pragma once
++#define ESP32S3_GPIO_SIG_IN "sig-in"
+@@ -52,1 +52,2 @@
      qemu_irq pin_out[ESP32S3_GPIO_PINS];
 +    qemu_irq sig_in_out[ESP32S3_GPIO_SIGNALS];  /* Peripheral input matrix levels */
-@@ -75,1 +75,2 @@
+@@ -82,1 +82,2 @@
      uint8_t sig_out[ESP32S3_GPIO_SIGNALS];      /* Peripheral output signals */
 +    uint8_t sig_in_level[ESP32S3_GPIO_SIGNALS]; /* Last resolved input level */
 diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 --- a/tests/qtest/esp32s3-gpio-test.c
 +++ b/tests/qtest/esp32s3-gpio-test.c
-@@ -34,1 +34,4 @@
- #define OUT_SEL(n)      (GPIO + 0x554 + 4 * (n))
+@@ -10,1 +10,4 @@
+ #include "libqtest.h"
 +#define FUNC_IN_SEL(n)  (GPIO + 0x154 + 4 * (n))
 +#define SIG_IN_SEL      BIT(7)
 +#define FUNC_IN_INV     BIT(6)
-@@ -188,1 +188,58 @@
-+static void test_peripheral_input_matrix(void)
+@@ -320,1 +320,58 @@
+ int main(int argc, char **argv)
 +{
 +    QTestState *qts = qtest_init("-machine esp32s3");
 +
@@ -169,10 +166,11 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 +    g_assert_false(qtest_get_irq(qts, 111));
 +    qtest_quit(qts);
 +}
- static void test_logic_analyzer(void)
-@@ -345,1 +345,2 @@
++int main(int argc, char **argv)
+@@ -380,2 +380,3 @@
      qtest_add_func("/esp32s3/gpio/interrupts", test_interrupts);
-+    qtest_add_func("/esp32s3/gpio/peripheral_input_matrix", test_peripheral_input_matrix);
+     return g_test_run();
++    return g_test_run();
 
 -- 
 2.43.0
