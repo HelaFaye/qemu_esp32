@@ -37,8 +37,11 @@ Patch 0046 was rebuilt against the cumulative state:
 The rebased patch has ten hunks; all declared old/new line counts match the hunk bodies. Patch-summary
 statistics now report 107 insertions across the three intended files. The corrected patch is committed
 in [36cb269](https://github.com/HelaFaye/qemu_esp32/commit/36cb2690ba954f4c94a3320f3204d41f8b9892e4).
-A new patch/build/qtest workflow is expected on this head; the first failure is retained and was not
-cancelled or rewritten. Do not mark patch 0046 validated until the second run completes.
+The corrected-head patch/build/qtest workflow
+[50519386480](https://github.com/HelaFaye/qemu_esp32/actions/runs/50519386480) is queued on
+patch commit `36cb2690ba954f4c94a3320f3204d41f8b9892e4`. The original failed run is retained
+and was not cancelled or rewritten. Do not mark patch 0046 validated until this second run
+completes successfully.
 
 ## 2026-12-19 — GP-SPI slave reset and chained-DMA qtests (patch 0045)
 
