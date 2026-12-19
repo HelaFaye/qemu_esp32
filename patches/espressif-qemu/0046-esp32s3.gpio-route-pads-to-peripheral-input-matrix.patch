@@ -4,28 +4,38 @@ Date: Sat, 19 Dec 2026 10:00:00 -0800
 Subject: [PATCH 46/46] esp32s3.gpio: route pads into peripheral input matrix
 
 Patch 0002 introduces native IO_MUX signals and board-pull/listener state;
-later patches add the logic analyzer. Route peripheral GPIO-matrix inputs
-after that cumulative GPIO foundation rather than the original 0001 skeleton.
+later patches add logic-analyzer bookkeeping. This patch adds peripheral
+input routing after the cumulative GPIO foundation.
 
-Expose a 256-line sig-in output for FUNCy_IN_SEL_CFG. Resolve pad sources,
-FUN_IE, inversion and constant sources on every pad or selector update.
-The output represents the combinational GPIO-matrix value; APB synchronizer
-timing and direct IO_MUX bypass remain out of scope.
+Expose 256 named sig-in outputs for FUNCy_IN_SEL_CFG. Resolve pad sources,
+FUN_IE, inversion and constant sources on pad and selector changes. The
+output models the combinational GPIO-matrix value only; APB synchronizer
+timing and direct IO_MUX bypass remain outside this patch.
 
-Add qtests for pad fan-out, changing levels, inversion, constants,
-input-enable changes, GPIO48 and reserved selectors.
+Add tests for pad fan-out, changing levels, inversion, constant sources,
+input-enable gating, GPIO48 and reserved selector values.
 
 ---
- hw/gpio/esp32s3_gpio.c          | 43 +++++++++++++++++++++++++++++++++++++++++++
+ hw/gpio/esp32s3_gpio.c          | 53 +++++++++++++++++++++++++++++++++++++++++++++++++++
  include/hw/gpio/esp32s3_gpio.h |  3 +++
- tests/qtest/esp32s3-gpio-test.c | 61 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 107 insertions(+)
+ tests/qtest/esp32s3-gpio-test.c | 63 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 119 insertions(+)
 
 diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 --- a/hw/gpio/esp32s3_gpio.c
 +++ b/hw/gpio/esp32s3_gpio.c
-@@ -198,1 +198,41 @@
- static uint64_t cpu_int_mask(ESP32S3GPIOState *s, uint32_t which)
+@@ -203,12 +203,52 @@
+ static uint64_t input_value(ESP32S3GPIOState *s)
+ {
+     uint64_t v = 0;
+     for (int n = 0; n < PINS; n++) {
+         if ((s->iomux_regs[n] & FUN_IE) && ((s->level >> n) & 1)) {
+             v |= 1ULL << n;
+         }
+     }
+     return v;
+ }
+ 
 +static bool matrix_pad_valid(unsigned int n)
 +{
 +    return n <= 21 || (n >= 26 && n <= 48);
@@ -66,18 +76,19 @@ diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 +        }
 +    }
 +}
+ static uint64_t cpu_int_mask(ESP32S3GPIOState *s, uint32_t which)
 @@ -459,3 +459,4 @@ static void update_pins(ESP32S3GPIOState *s)
      latch_levels(s);
      update_irq(s);
- }
 +    update_input_signals(s);
+ }
 @@ -510,4 +510,5 @@
      if (addr >= A_FUNC0_IN_SEL && addr <= A_FUNC255_IN_SEL) {
          s->func_in_sel[(addr - A_FUNC0_IN_SEL) / 4] = value & 0xFF;
++        update_input_signals(s);
          return;
      }
-+        update_input_signals(s);
-@@ -728,1 +728,2 @@
+@@ -728,1 +728,2 @@ static void esp32s3_gpio_init(Object *obj)
      qdev_init_gpio_in_named(DEVICE(s), esp32s3_gpio_pin_pull, ESP32S3_GPIO_PIN_PULL, PINS);
 +    qdev_init_gpio_out_named(DEVICE(s), s->sig_in_out, ESP32S3_GPIO_SIG_IN, ESP32S3_GPIO_SIGNALS);
 diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
@@ -100,8 +111,7 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 +#define FUNC_IN_SEL(n)  (GPIO + 0x154 + 4 * (n))
 +#define SIG_IN_SEL      BIT(7)
 +#define FUNC_IN_INV     BIT(6)
-@@ -186,1 +186,58 @@
- static void test_logic_analyzer(void)
+@@ -188,1 +188,58 @@
 +static void test_peripheral_input_matrix(void)
 +{
 +    QTestState *qts = qtest_init("-machine esp32s3");
@@ -159,8 +169,10 @@ diff --git a/tests/qtest/esp32s3-gpio-test.c b/tests/qtest/esp32s3-gpio-test.c
 +    g_assert_false(qtest_get_irq(qts, 111));
 +    qtest_quit(qts);
 +}
+ static void test_logic_analyzer(void)
 @@ -345,1 +345,2 @@
      qtest_add_func("/esp32s3/gpio/interrupts", test_interrupts);
 +    qtest_add_func("/esp32s3/gpio/peripheral_input_matrix", test_peripheral_input_matrix);
+
 -- 
 2.43.0
