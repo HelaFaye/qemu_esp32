@@ -1,3 +1,34 @@
+## 2026-12-22 — GP-SPI slave DATA_BITLEN for short transfers (patch 0046)
+
+Patch 0044 set `SLAVE1.DATA_BITLEN` to the bits received less one for every slave transfer.
+ESP-IDF v6.1.1 `spi_slave_hal_store_result()` (`components/esp_hal_gpspi/spi_slave_hal_iram.c`)
+adds the bit back only when the register reads the armed length less one; its comment says a
+shorter transfer reports the length sent. So the driver gave `trans_len` 15 for a 16-bit partial
+transfer instead of the 16 its documentation describes. Found by `HelaFaye/AllTheFish`'s
+SPI-slave runtime test (`firmware/sp2-exi/driver_runtime_main.c`), which currently accepts 15 as
+a known model limitation. Patch 0046 takes the armed length from the TX DMA chain: reaching it
+gives the length less one (also when the master clocks more, so `trans_len` reads the length);
+a shorter transfer gives the bits received. Without a TX DMA chain (W0–W15) a transfer still
+counts as complete. This follows the driver's contract and comment; ESP32-S3 silicon behaviour
+for short transfers is not measured.
+
+### Verification (local, 2026-12-22)
+
+- `build.sh` series (0001–0046) applies; `esp32s3-exi-host-test` passes 4/4, including the new
+  `dma-bitlen` case (complete and over-length transfers against a 16-byte chain read 127) and the
+  updated `dma` case (8 of 16 armed bytes reads 64).
+- Every qtest in `.github/workflows/espressif-qemu.yml` passes (24 suites, 102 tests).
+- `firmware/exi-slave` built with ESP-IDF v6.1.1 (`espressif/idf:v6.1.1@sha256:2b4f966c…`):
+  `check.py --icount 2 --reads 24` passes at 27 MHz and 1 MHz (`all reads ok`, full length 24 of 24).
+- AllTheFish SPI-slave runtime test on the patched QEMU: PASS on two boots in three runs, partial
+  `trans_len` 16 on every boot.
+- Separately observed there (no model change): ESP-IDF's USB-Serial-JTAG connection monitor runs in
+  the tick hook, and `SysTickIsrHandler` replays missed ticks back-to-back; when the tick is serviced
+  four or more ticks late in emulation (seen around `spi_slave_free`/`spi_slave_initialize`), the
+  monitor sees one SOF and then none, and the console drops writes until the next SOF. The SOF timer
+  itself runs on the virtual clock like the systimer; guests that must not lose console lines should
+  wait for `usb_serial_jtag_is_connected()`.
+
 ## 2026-12-22 — ESP32-S3 watchdog stages take effect (patch 0045)
 
 The shared Espressif timer-group model (`hw/timer/esp_timg.c`) applied the MWDT's stage
