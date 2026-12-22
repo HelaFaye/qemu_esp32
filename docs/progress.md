@@ -1,3 +1,27 @@
+## 2026-12-22 — ESP32-S3 watchdog stages take effect (patch 0045)
+
+The shared Espressif timer-group model (`hw/timer/esp_timg.c`) applied the MWDT's stage
+actions, prescaler and hold values only on a `WDTCONFIG0` write with `CONF_UPDATE_EN`
+(bit 22). ESP32-S3 has no such bit (no `wdt_conf_update_en` in ESP-IDF's S3
+`timer_group_struct.h`; the S3 `mwdt_ll.h` never writes it), so on the `esp32s3` machine
+every stage stayed OFF: the Task Watchdog and the interrupt watchdog never fired. It was found
+in `HelaFaye/esp32-fan-array-driver`, whose control-task watchdog could not be shown to fire
+in QEMU (that repo's `docs/VALIDATION.md`). Patch 0045 adds a class flag set for S3 only, so
+`WDTCONFIG0`–`WDTCONFIG5` take effect when written; write-protection still applies.
+
+### Verification (local, 2026-12-22)
+
+- `build.sh` series (0001–0045) applies; `esp32s3-mwdt-test` passes 4/4, and fails its first
+  case with the S3 flag cleared.
+- Every qtest in `.github/workflows/espressif-qemu.yml` passes (24 suites, 101 tests).
+- `esp32-fan-array-driver` on the patched QEMU, built with ESP-IDF v5.5.6: the output-disabled
+  boot smoke and the controller fixture both stay clean past the 5 s Task Watchdog timeout; an
+  image that hangs its Core 1 task reports `Task watchdog got triggered … fan_rt_ctrl (CPU 1)`
+  1 s after the hang (its watchdog timeout) and panics.
+- Not run locally: this repo's `firmware.yml` guests (meshcore-bare, gpio-validate, exi-slave,
+  gbagate, T-Deck, T-Display-S3, …). With watchdogs now able to fire, a guest that starves its
+  idle tasks in emulation could newly reset; that workflow runs on this branch's push.
+
 ## 2026-12-19 — GP-SPI slave mode and test-side EXI host (patch 0044)
 
 Patch 0044 adds ESP32-S3 GP-SPI2/3 slave mode following the ESP-IDF `spi_slave` driver

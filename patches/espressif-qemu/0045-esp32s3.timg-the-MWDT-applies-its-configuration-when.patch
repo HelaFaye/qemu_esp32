@@ -1,0 +1,249 @@
+From 9e9a4ff7b21452964eb3ba2aa978e30176b05062 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:46:50 +0000
+Subject: [PATCH 45/45] esp32s3.timg: the MWDT applies its configuration when
+ written
+
+The shared timer-group model applied WDTCONFIG0's stage actions, and the
+WDTCONFIG1 prescaler and WDTCONFIG2-5 hold values, only on a WDTCONFIG0
+write with CONF_UPDATE_EN (bit 22) set. ESP32-S3 has no such bit: ESP-IDF's
+timer_group_struct.h for it has no wdt_conf_update_en, and its mwdt_ll.h
+never writes one. So on the esp32s3 machine every stage stayed OFF, and
+neither the Task Watchdog nor the interrupt watchdog could fire: a hung
+task under ESP-IDF 5.5 printed nothing and never reset.
+
+A class flag, m_wdt_no_conf_update, set for ESP32-S3, makes WDTCONFIG0-5
+take effect when written, while write-protection still applies. Targets
+that have the bit (ESP32-C3 and later) are unchanged.
+
+Test: esp32s3-mwdt-test: stage 0's interrupt after its hold without
+CONF_UPDATE_EN, a hold written after the enable, a feed restarting the
+stage, and a write-protected configuration not applied.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01C3b4bBLGqgcuJG3GyYDk6M
+---
+ hw/timer/esp32s3_timg.c         |   3 +
+ hw/timer/esp_timg.c             |  12 ++-
+ include/hw/timer/esp_timg.h     |   5 ++
+ tests/qtest/esp32s3-mwdt-test.c | 128 ++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build         |   2 +-
+ 5 files changed, 148 insertions(+), 2 deletions(-)
+ create mode 100644 tests/qtest/esp32s3-mwdt-test.c
+
+diff --git a/hw/timer/esp32s3_timg.c b/hw/timer/esp32s3_timg.c
+index 3746093..f41237a 100644
+--- a/hw/timer/esp32s3_timg.c
++++ b/hw/timer/esp32s3_timg.c
+@@ -14,6 +14,9 @@ static void esp32s3_timg_class_init(ObjectClass *klass, void *data)
+ {
+     ESPTimgClass* esp = ESP_TIMG_CLASS(klass);
+     esp->m_has_t1 = true;
++    /* The S3 TRM's TIMG_WDTCONFIG0 has no WDT_CONF_UPDATE_EN, nor does ESP-IDF's
++     * timer_group_struct.h for it, and its mwdt_ll.h never sets one. */
++    esp->m_wdt_no_conf_update = true;
+ }
+ 
+ static const TypeInfo esp32s3_timg_info = {
+diff --git a/hw/timer/esp_timg.c b/hw/timer/esp_timg.c
+index f36eaab..0991f76 100644
+--- a/hw/timer/esp_timg.c
++++ b/hw/timer/esp_timg.c
+@@ -280,7 +280,10 @@ static void esp_wdt_update_config(ESPWdtState* wdt, uint32_t value)
+     const bool enabled = FIELD_EX32(value, TIMG_WDTCONFIG0, EN) ? true : false;
+     const bool enabled_changed = FIELD_EX32(former_conf, TIMG_WDTCONFIG0, EN) != enabled;
+ 
+-    if (FIELD_EX32(value, TIMG_WDTCONFIG0, CONF_UPDATE_EN)) {
++    ESPTimgState *s = container_of(wdt, ESPTimgState, wdt);
++    const bool update = ESP_TIMG_GET_CLASS(s)->m_wdt_no_conf_update ||
++                        FIELD_EX32(value, TIMG_WDTCONFIG0, CONF_UPDATE_EN);
++    if (update) {
+         /* If the prescaler value or the source clock changed update the timer */
+         if ((FIELD_EX32(wdt->prescaler_mirror, TIMG_WDTCONFIG1, CLK_PRESCALE) != wdt->prescaler) ||
+             (FIELD_EX32(former_conf, TIMG_WDTCONFIG0, USE_XTAL) != FIELD_EX32(value, TIMG_WDTCONFIG0, USE_XTAL)))
+@@ -700,12 +703,19 @@ static void esp_timg_write(void *opaque, hwaddr addr,
+             break;
+         case A_TIMG_WDTCONFIG1:
+             s->wdt.prescaler_mirror = value;
++            if (klass->m_wdt_no_conf_update) {
++                /* No update bit: apply now, as a WDTCONFIG0 rewrite would */
++                esp_wdt_update_config(&s->wdt, s->wdt.config0);
++            }
+             break;
+         case A_TIMG_WDTCONFIG2:
+         case A_TIMG_WDTCONFIG3:
+         case A_TIMG_WDTCONFIG4:
+         case A_TIMG_WDTCONFIG5:
+             s->wdt.stage_mirror[(addr - A_TIMG_WDTCONFIG2) / sizeof(uint32_t)] = value;
++            if (klass->m_wdt_no_conf_update) {
++                esp_wdt_update_config(&s->wdt, s->wdt.config0);
++            }
+             break;
+         case A_TIMG_WDTFEED:
+             esp_wdt_feed(&s->wdt);
+diff --git a/include/hw/timer/esp_timg.h b/include/hw/timer/esp_timg.h
+index 2e8de0b..d65f5d1 100644
+--- a/include/hw/timer/esp_timg.h
++++ b/include/hw/timer/esp_timg.h
+@@ -180,6 +180,11 @@ typedef struct ESPTimgClass {
+     SysBusDeviceClass parent_class;
+     /* Virtual attribute */
+     size_t m_has_t1;
++    /*
++     * The MWDT has no WDT_CONF_UPDATE_EN (ESP32-S3): WDTCONFIG0-5 take effect
++     * when written, instead of when CONF_UPDATE_EN is set.
++     */
++    bool m_wdt_no_conf_update;
+ } ESPTimgClass;
+ 
+ 
+diff --git a/tests/qtest/esp32s3-mwdt-test.c b/tests/qtest/esp32s3-mwdt-test.c
+new file mode 100644
+index 0000000..4fb5b8a
+--- /dev/null
++++ b/tests/qtest/esp32s3-mwdt-test.c
+@@ -0,0 +1,128 @@
++/*
++ * QTest for the ESP32-S3 timer-group watchdog (MWDT) without WDT_CONF_UPDATE_EN.
++ * ESP32-S3 has no such bit, so ESP-IDF never writes it: WDTCONFIG0-5 must take
++ * effect when written. The stage-0 interrupt (TIMG_WDT_INT_RAW) is what the Task
++ * Watchdog and the interrupt watchdog wait for.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "libqtest.h"
++
++#define TIMG0           0x6001F000
++#define WDTCONFIG0      (TIMG0 + 0x48)
++#define WDTCONFIG1      (TIMG0 + 0x4c)
++#define WDTCONFIG2      (TIMG0 + 0x50)      /* Stage 0 hold, in WDT clock ticks */
++#define WDTFEED         (TIMG0 + 0x60)
++#define WDTWPROTECT     (TIMG0 + 0x64)
++#define INT_ENA         (TIMG0 + 0x70)
++#define INT_RAW         (TIMG0 + 0x74)
++#define INT_CLR         (TIMG0 + 0x7c)
++
++#define WKEY            0x50d83aa1
++#define WDT_EN          BIT(31)
++#define STG0_INT        (1u << 29)          /* Stage 0 action: interrupt */
++#define WDT_INT         BIT(2)              /* S3 has T0 and T1: WDT is bit 2 */
++
++/* APB (80 MHz) / 80: one WDT tick per microsecond */
++#define PRESCALE_1MHZ   (80u << 16)
++#define US              1000                /* ns */
++
++static QTestState *start(void)
++{
++    QTestState *qts = qtest_init("-machine esp32s3");
++    qtest_writel(qts, WDTWPROTECT, WKEY);
++    qtest_writel(qts, INT_CLR, WDT_INT);
++    qtest_writel(qts, INT_ENA, WDT_INT);
++    return qts;
++}
++
++static bool fired(QTestState *qts)
++{
++    return qtest_readl(qts, INT_RAW) & WDT_INT;
++}
++
++/* Configured and enabled without CONF_UPDATE_EN, stage 0 fires after its hold */
++static void test_no_update_bit(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, WDTCONFIG1, PRESCALE_1MHZ);
++    qtest_writel(qts, WDTCONFIG2, 1000);
++    qtest_writel(qts, WDTCONFIG0, WDT_EN | STG0_INT);
++    g_assert_cmphex(qtest_readl(qts, WDTCONFIG0) & BIT(22), ==, 0);
++
++    qtest_clock_step(qts, 990 * US);
++    g_assert_false(fired(qts));
++    qtest_clock_step(qts, 20 * US);
++    g_assert_true(fired(qts));
++    qtest_quit(qts);
++}
++
++/* A hold written after the enable takes effect at once */
++static void test_hold_after_enable(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, WDTCONFIG1, PRESCALE_1MHZ);
++    qtest_writel(qts, WDTCONFIG2, 1000000);     /* 1 s */
++    qtest_writel(qts, WDTCONFIG0, WDT_EN | STG0_INT);
++    qtest_writel(qts, WDTCONFIG2, 1000);        /* 1 ms */
++
++    qtest_clock_step(qts, 1010 * US);
++    g_assert_true(fired(qts));
++    qtest_quit(qts);
++}
++
++/* A feed restarts stage 0 */
++static void test_feed(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, WDTCONFIG1, PRESCALE_1MHZ);
++    qtest_writel(qts, WDTCONFIG2, 1000);
++    qtest_writel(qts, WDTCONFIG0, WDT_EN | STG0_INT);
++
++    qtest_clock_step(qts, 900 * US);
++    qtest_writel(qts, WDTFEED, 1);
++    qtest_clock_step(qts, 900 * US);
++    g_assert_false(fired(qts));
++    qtest_clock_step(qts, 200 * US);
++    g_assert_true(fired(qts));
++    qtest_quit(qts);
++}
++
++/* Write-protected, the configuration is not applied */
++static void test_protected(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, WDTWPROTECT, 0);
++    qtest_writel(qts, WDTCONFIG1, PRESCALE_1MHZ);
++    qtest_writel(qts, WDTCONFIG2, 1000);
++    qtest_writel(qts, WDTCONFIG0, WDT_EN | STG0_INT);
++
++    qtest_clock_step(qts, 5000 * US);
++    g_assert_false(fired(qts));
++
++    /* Unlocked again, the same write enables it */
++    qtest_writel(qts, WDTWPROTECT, WKEY);
++    qtest_writel(qts, WDTCONFIG0, WDT_EN | STG0_INT);
++    qtest_clock_step(qts, 1010 * US);
++    g_assert_true(fired(qts));
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/esp32s3/mwdt/no-update-bit", test_no_update_bit);
++    qtest_add_func("/esp32s3/mwdt/hold-after-enable", test_hold_after_enable);
++    qtest_add_func("/esp32s3/mwdt/feed", test_feed);
++    qtest_add_func("/esp32s3/mwdt/protected", test_protected);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 6777fb5..f09eb4e 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -275,7 +275,7 @@ qtests_riscv32 = \
+ qtests_xtensa = \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+-  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-clock-test', 'esp32s3-uart-wire-test', 'esp32s3-uart-rx-timeout-test', 'esp32s3-ledc-test', 'esp32s3-exi-host-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test', 'esp32s3-gpio-test', 'esp32s3-gpspi-test', 'esp32s3-spi-devices-test', 'esp32s3-i2c-test', 'esp32s3-i2c-devices-test', 'esp32s3-sx1262-test', 'esp32s3-usb-serial-jtag-test', 'esp32s3-brownout-test', 'esp32s3-phy-test', 'esp32s3-lcd-cam-test', 'esp32s3-wifi-test', 'esp32s3-rmt-test', 'esp32s3-mmu-test', 'esp32s3-sdr-test', 'esp32s3-i2spi-test', 'esp32s3-clock-test', 'esp32s3-uart-wire-test', 'esp32s3-uart-rx-timeout-test', 'esp32s3-ledc-test', 'esp32s3-exi-host-test', 'esp32s3-mwdt-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-spi-test'] : [])
+ 
+ qtests_riscv64 = \
+-- 
+2.43.0
+
