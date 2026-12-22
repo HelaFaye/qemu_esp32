@@ -338,3 +338,47 @@ Not yet modeled or verified:
 4. Keep hardware timing and electrical claims separate; QEMU behavior is not a substitute for bench validation.
 
 No physical I2SPI fan-hub selector or ESP32-S3 SPI-slave transport has been validated by this milestone.
+
+## 2026-12-22 — ESP-IDF spi_slave contract tests (firmware/spi-slave-contract)
+
+**Branch:** `test/esp32s3-spi-slave-contract` (from `master` at `dbb1aaf`)
+
+Added `firmware/spi-slave-contract`, an ESP-IDF v5.5.6 app, and its `check.py`, which plays
+the master through `esp32s3.exi-host` (0044). Each row of the driver's contract (from v5.5.6's
+`spi_slave.rst`, `spi_slave.c`, `spi_common.c`, `spi_slave_hal_iram.c`) is a stage; the
+README's table lists what each asserts. CI: two steps in `firmware.yml`'s `exi-slave` job.
+
+### Results (local, QEMU built from master's patch series)
+
+All checks pass, three runs in a row. Two firmware mutations each fail it: READY never
+asserted (the ready stage, and ownership's transfers then run ahead of the slave), and results
+retrieved at once (the dropped-result check).
+
+Found on the way:
+
+- **Recorded, not asserted:** the docs say an overlong transfer's `trans_len` is `length`; on
+  the S3 the HAL never gives the peripheral the length (`spi_ll_slave_set_rx/tx_bitlen` are
+  empty), and the HAL's comment says a short transfer counts its bits. The model stores bits
+  received less one: short 4 bytes reads 31, overlong 12 bytes 95. Which is right is a board
+  measurement; changing the model waits for it.
+- **Recorded, not asserted:** v5.5 accepts a 6-byte rx length (not a multiple of 4) but rounds
+  the RX DMA descriptor up to 8 (`spi_common.c`); on the model the DMA writes 2 bytes past the
+  buffer. spi_slave.c says the peripheral stops it on these chips; unmeasured.
+- The driver keeps `queue_size` waiting descriptors plus the armed one, and its ISR drops a
+  result that finds the `queue_size`-deep result queue full (an unchecked
+  `xQueueSendFromISR`): asserted, as the reason retrieval is mandatory.
+- The interrupt watchdog (working since 0045) ends a test that holds interrupts off for 1.5 s;
+  this app turns it off.
+- **Open:** on the emulator, the USB Serial/JTAG console lost two lines written back to back
+  (the driver's error line and the next stage's `ready`); this app's console is UART0. Not yet
+  investigated in the USB Serial/JTAG model (0007, 0025).
+- **Open:** GPIO14, open drain with the pull-up and its output 1, reads low until it is first
+  driven low and released (`ready_level=0` in the start line). Not yet investigated in the
+  GPIO model.
+
+### Verification boundary
+
+Emulated: the driver's software contract against 0044's slave model. Not shown: a real
+ESP32-S3's `trans_len` and DMA stop behavior, turnaround on silicon, or any board's
+electrical reliability at 27 or 32 MHz (Espressif specifies up to 60 MHz under its stated
+conditions; that is not a board measurement).

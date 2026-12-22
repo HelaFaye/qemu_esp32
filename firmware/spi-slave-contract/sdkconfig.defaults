@@ -1,0 +1,13 @@
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+# The console on UART0, not USB: on the emulator the USB Serial/JTAG console lost lines
+# written back to back (the driver's error line and the next stage's 'ready'), and this test
+# steps on its lines
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_TASK_WDT_EN=n
+CONFIG_APP_REPRODUCIBLE_BUILD=y
+# The isrcore stage keeps interrupts off on one core for 1.5 s, to show completion waits for
+# them; the interrupt watchdog (300 ms) would end the test there. Test app only.
+CONFIG_ESP_INT_WDT=n
