@@ -1,3 +1,49 @@
+## 2026-12-23 — Board nets in openEMS (kicad/emsim.py), line delay in la/pinsim.py
+
+`kicad/emsim.py` reads a two-layer `.kicad_pcb` (tracks, pads, vias, filled zones, the board's
+stackup) into an openEMS FDTD model and solves chosen nets between two pads each: a 50 ohm
+lumped port at each pad to the nearest reference copper, routed so it crosses no other copper
+(another net's, or the net's own track), one run per net. The result is the raw S-parameters
+and a reduction per net: S11/S21 at 200 MHz, 500 MHz and 1 GHz, near- and far-end coupling to
+each other net, and the net as a uniform line (Z0 and one-way delay from S11/S21 over
+200 MHz–1.5 GHz). `--board-json` turns the line into `la/pinsim.py`'s per-pin `c_trace` and
+the new `delay_s`, which shifts every edge after the first by the line's delay. openEMS is
+optional and not vendored (GPLv3); CI runs `kicad/test_emsim.py`, which needs no openEMS.
+
+### First use: AllTheFish's SP2 daughterboard (derived values)
+
+Board `AllTheFish_SP2_Daughterboard.kicad_pcb` at HelaFaye/AllTheFish `93b80e8` (branch
+`claude/sp2-board-design`), five EXI nets edge finger (J1) to Samtec header (J2), reference
+`SP2_GND_CONTACT_2`/`_8` plus a console-ground bar and finger tabs (`--reference`, an
+assumption for the console's side), 0.15 mm cells, fmax 4 GHz.
+
+| Net | Z0 (ohm) | td (ps) | C (pF) | S21 at 200 MHz / 1 GHz (dB) | Worst coupling at 200 MHz (dB) |
+|---|---|---|---|---|---|
+| SP2_CLK | 83.3 | 259 | 3.11 | −0.37 / −1.68 | −25.6 (GC_IN) |
+| SP2_GC_OUT | 88.1 | 234 | 2.66 | −0.81 / −2.62 | −17.2 (CS) |
+| SP2_GC_IN | 100.2 | 236 | 2.35 | −0.68 / −4.05 | −17.6 (CS) |
+| SP2_CS | 102.4 | 163 | 1.59 | −0.73 / −4.45 | −17.2 (GC_OUT) |
+| SP2_INT | 89.0 | 276 | 3.10 | −0.53 / −2.06 | −19.1 (GC_OUT) |
+
+Each run converged (−25 dB energy in 80,745–86,128 steps, 12.6–14 min, 1.59 M cells); the
+whole solve took 71 min. Near-end coupling is the one reciprocal pair (S_ij = S_ji) and is
+a check on the ports: driven from either net it agrees within 0.13 dB for every pair
+stronger than −20 dB (CS↔GC_IN −17.61/−17.60 dB) and within 0.85 dB for all (CLK↔INT at
+−26 dB). Far-end coupling is not reciprocal between the two runs and differs by up to
+3.3 dB (CLK↔INT at −31/−35 dB). A first solve with
+ports that crossed other fingers, ran along their own track or ended on a floating ground
+gave S21 of −4 to −15 dB on three nets; those ports are what the blocking rules and the
+`--reference` option fix (tests in `test_emsim.py`).
+
+### Verification (local, 2026-12-23)
+
+- `pytest kicad/ la/`: 36 passed, 2 skipped; `test_emsim.py` 8 passed, including an ideal
+  line's Z0 and delay recovered by `line_params`.
+- openEMS-Project `71dec6f` (openEMS v0.37.0-102-g37022fc, CSXCAD `ff72b26`), built with
+  `update_openEMS.sh --python --disable-GUI`; not in CI.
+- Not shown: anything on hardware. These are effective values (pads and port inductance
+  included) for one geometry, stackup and port choice.
+
 ## 2026-12-22 — GP-SPI slave DATA_BITLEN for short transfers (patch 0046)
 
 Patch 0044 set `SLAVE1.DATA_BITLEN` to the bits received less one for every slave transfer.
