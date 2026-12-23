@@ -25,7 +25,10 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kiboard import child, children, parse_sexpr, value  # noqa: E402
@@ -334,6 +337,75 @@ def _frequencies(fmax, n=400):
     return [fmax * (k + 1) / n for k in range(n)]
 
 
+class _Tee:
+    """Copy what openEMS's C++ core writes to file descriptor 1 into a buffer while it
+    still reaches the terminal or log (the core prints its own progress and timing)."""
+
+    def __enter__(self):
+        sys.stdout.flush()
+        self.saved = os.dup(1)
+        r, w = os.pipe()
+        os.dup2(w, 1)
+        os.close(w)
+        self.chunks = []
+
+        def pump():
+            while True:
+                data = os.read(r, 65536)
+                if not data:
+                    break
+                self.chunks.append(data)
+                os.write(self.saved, data)
+            os.close(r)
+
+        self.thread = threading.Thread(target=pump, daemon=True)
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        sys.stdout.flush()
+        os.dup2(self.saved, 1)          # closes the pipe's last write end: the pump ends
+        self.thread.join()
+        os.close(self.saved)
+        self.text = b"".join(self.chunks).decode("utf-8", "replace")
+        return False
+
+
+def parse_run_log(text):
+    """openEMS's own report of a run: engine, cells, steps, solver seconds. Fields it did
+    not print are left out."""
+    out = {}
+    m = re.search(r"Create FDTD engine \(([^)]*)\)", text)
+    if m:
+        out["engine_report"] = m.group(1).strip()
+    m = re.findall(r"Time for (\d+) iterations with ([0-9.e+]+) cells : ([0-9.]+) sec", text)
+    if m:
+        steps, cells, sec = m[-1]
+        out.update(steps=int(steps), cells=int(float(cells)), solve_s=float(sec))
+        if out["solve_s"] > 0:
+            out["mcells_per_s"] = out["cells"] * out["steps"] / out["solve_s"] / 1e6
+    m = re.findall(r"Best performance found using (\d+) threads", text)
+    if m:
+        out["threads"] = int(m[-1])
+    if re.search(r"Warning: Max\. number of timesteps", text):
+        out["hit_step_limit"] = True
+    return out
+
+
+def run_timing(text, wall_s):
+    """The timing record of one run. EMSIM_DEVICE names the device (e.g. laptop-avx2;
+    default: the engine) and EMSIM_ALONGSIDE the devices solving at the same time
+    (comma-separated, empty when it ran alone): what the split planner (emsplan.py)
+    builds its profile from. No host name is recorded."""
+    engine = os.environ.get("OPENEMS_ENGINE", "fastest")
+    t = {"engine": engine,
+         "device": os.environ.get("EMSIM_DEVICE") or engine,
+         "alongside": sorted(x for x in os.environ.get("EMSIM_ALONGSIDE", "").split(",") if x),
+         "wall_s": round(wall_s, 3)}
+    t.update(parse_run_log(text))
+    return t
+
+
 def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=120000,
           end_criteria=10 ** (-25 / 10), excite=None):
     """Run openEMS: one run per net, its first port excited, every port loaded with 50 ohm.
@@ -414,7 +486,10 @@ def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=1200
         grid.SmoothMeshLines("x", res)
         grid.SmoothMeshLines("y", res)
         grid.SmoothMeshLines("z", st["h"] / 4, ratio=1.4)
-        fdtd.Run(path, cleanup=True, verbose=0)
+        t0 = time.time()
+        with _Tee() as tee:
+            fdtd.Run(path, cleanup=True, verbose=0)
+        timing = run_timing(tee.text, time.time() - t0)
         exc = [o for o, p in zip(objs, ports) if p["net"] == net and p["end"] == "near"][0]
         for o in objs:
             o.CalcPort(path, np.array(f), ref_impedance=50)
@@ -423,7 +498,7 @@ def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=1200
         for o, p in zip(objs, ports):
             sij = o.uf_ref / inc
             s["%s.%s" % (p["net"], p["end"])] = [(float(v.real), float(v.imag)) for v in sij]
-        runs[net] = {"f": f, "s": s, "engine": os.environ.get("OPENEMS_ENGINE", "fastest")}
+        runs[net] = {"f": f, "s": s, "engine": timing["engine"], "timing": timing}
     return {"settings": {"fmax_hz": fmax, "res_mm": res, "air_mm": air, "max_steps": max_steps,
                          "end_criteria": end_criteria, "boundary": "PML_8",
                          "excitation": "Gaussian, f0 = fc = fmax / 2",

@@ -100,6 +100,16 @@ kicad/emsim.py board.kicad_pcb --net ... --ground GND --merge a.json b.json --ou
   inverted from S11 and S21 over 200 MHz-1.5 GHz (`line_params`, checked on a closed-form
   line in `test_emsim.py`). Pads and port inductance are folded in: they're effective
   values. `--board-json` writes td as `delay_s` and td / Z0 as `c_trace` for la/pinsim.py.
+- **Timing and split planning.** Each run records openEMS's own report: engine, cells,
+  steps, solver seconds, MCells/s, plus `EMSIM_DEVICE` (a device name of your choosing; no
+  host name is recorded) and `EMSIM_ALONGSIDE` (the devices solving at the same time).
+  `kicad/emsplan.py profile` turns runs into per-device speeds, alone and alongside each
+  other device. `kicad/emsplan.py plan` simulates every assignment of nets to devices, each
+  device's speed following which others are busy, and recommends a split only when it beats
+  the fastest single device by more than `--noise` (default 10%). An unmeasured pairing is
+  refused unless `--assume-independent`. On a Ryzen 7 7730U APU the AVX2 engine and the
+  integrated GPU share the memory bus: together they were 9% slower than AVX2 alone, which
+  `test_emsplan.py` reproduces.
 - **Splitting a solve.** Every net's run is independent, so several processes can solve one
   model at once, each with `--excite` naming its nets and its own engine (`OPENEMS_ENGINE`,
   for example `cpu` for the AVX2 engine in one process and `gpu` in another). `--merge`

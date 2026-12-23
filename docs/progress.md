@@ -1,3 +1,37 @@
+## 2026-12-23 — emsim: merge, run timing; emsplan.py split planner
+
+Branch `claude/emsim-merge`:
+- `emsim.py --merge` joins results of one model solved by several processes, each with
+  its own `--excite` nets and engine. It refuses mismatched inputs, settings or ports, and
+  a net that comes from more than one result.
+- Each run records openEMS's own timing report: engine, cells, steps, solver and wall
+  seconds, MCells/s, `EMSIM_DEVICE` and `EMSIM_ALONGSIDE`. The C++ core's stdout is teed,
+  so its progress still reaches the log.
+- `kicad/emsplan.py` builds per-device speed profiles from those records and plans
+  net-to-device splits. It does an exhaustive search up to 20,000 assignments, then a
+  greedy one, simulating each device's speed as others start and finish.
+
+### Verification (local, 2026-12-23)
+
+- `pytest kicad/ la/`: 47 passed, 2 skipped. `test_emsplan.py` has 10 tests:
+  - its laptop fixture reproduces the measured concurrent run, 670.7 s;
+  - the APU is told to use AVX2 alone;
+  - devices with their own memory are told to split;
+  - an unmeasured pairing is refused.
+- The merge was checked on the AllTheFish daughterboard result split in two and merged:
+  the reduction is identical to the original.
+- A small real solve (openEMS-Project `71dec6f`, AVX2 engine, in the container) wrote a
+  complete timing record.
+- Measured on an AMD Ryzen 7 7730U APU, AllTheFish daughterboard, 1.59 M cells:
+
+  | Plan | Wall time |
+  |---|---|
+  | AVX2 alone, two nets one after the other | 616 s |
+  | AVX2 and the integrated GPU at the same time | 674 s |
+
+  The GPU engine ran only with `HSA_OVERRIDE_GFX_VERSION=9.0.0` and its plugin built for
+  gfx900; built for gfx90c it aborts in HIP's xnack check.
+
 ## 2026-12-23 — Board nets in openEMS (kicad/emsim.py), line delay in la/pinsim.py
 
 `kicad/emsim.py` reads a two-layer `.kicad_pcb` (tracks, pads, vias, filled zones, the board's
