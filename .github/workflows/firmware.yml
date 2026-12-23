@@ -168,11 +168,28 @@ jobs:
         run: |
           chmod +x "$QEMU_XTENSA"
           python3 firmware/exi-slave/check.py "$RUNNER_TEMP/exi/flash.bin" "$RUNNER_TEMP/exi/run" --icount 2
+      # ESP-IDF's spi_slave contract on the same model, stage by stage
+      # (firmware/spi-slave-contract): CS framing, readiness, trans_len, DMA buffer rules,
+      # descriptor ownership, the ISR's core, callbacks in interrupt context, turnaround
+      - name: Build spi-slave-contract
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh" >/dev/null
+          firmware/spi-slave-contract/build.sh "$RUNNER_TEMP/contract"
+      - name: The spi_slave driver's contract through the EXI host
+        shell: bash
+        env:
+          QEMU_XTENSA: ${{ runner.temp }}/qemu/qemu-system-xtensa
+          QEMU_BIOS: ${{ runner.temp }}/qemu/bios
+        run: |
+          python3 firmware/spi-slave-contract/check.py "$RUNNER_TEMP/contract/flash.bin" "$RUNNER_TEMP/contract/run"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: exi-slave
-          path: ${{ runner.temp }}/exi/run
+          path: |
+            ${{ runner.temp }}/exi/run
+            ${{ runner.temp }}/contract/run
 
   gbagate:
     needs: qemu
