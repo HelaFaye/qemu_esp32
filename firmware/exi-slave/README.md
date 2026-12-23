@@ -10,15 +10,31 @@ no Wi-Fi.
   GPIO11, data out GPIO13. It runs in mode 0 with DMA.
 - **INT** is GPIO14, open drain with the internal pull-up, active low.
 
-## The two-phase protocol
+## Protocol v2
 
-1. **Phase A.** The host clocks an 8-byte header: opcode, count, LBA (big-endian) and 2 pad
-   bytes. It reads back a status: `A7 F1`, a sequence number, the state.
-2. **Turnaround.** For `0x10` (read), the slave fills count × 512 bytes, arms them, and pulls INT
-   low from the driver's `post_setup_cb`, once the transfer is armed.
-3. **Phase B.** The host clocks the payload out. The slave releases INT and arms phase A again.
+Readiness travels in the status, so a host can work by polling and never needs INT. Dolphin,
+for one, drives EXI channel 2's interrupt from SP1. The contract is in AllTheFish's
+`docs/engineering/sp2-p4-bridge-contract.md`.
+
+1. **Every session starts with an 8-byte exchange.** The host clocks a header: opcode,
+   count, LBA (big-endian) and 2 pad bytes. Meanwhile the slave sends its status: `A7 F1`, a
+   sequence number counting sessions, the state, then 4 reserved bytes.
+2. **Read request.** `0x10` with count 1–2 asks for count × 512 bytes; the state goes from 0
+   (idle) to 1 (preparing).
+3. **Polling.** Status-only sessions with the `0x00` (poll) header follow. After 3 of them,
+   the payload is ready.
+4. **Ready.** The slave arms the 8 status bytes, with state 2 (ready), and the payload as one
+   transaction, and pulls INT low. The host keeps CS low after reading state 2 and clocks the
+   payload in the same session.
+5. **Declining.** A host that deselects after 8 bytes has declined the payload; the slave
+   sees a 64-bit transfer and arms the payload again.
+6. **Between transactions** the slave isn't armed and the host reads 0xFF. With no `A7 F1`,
+   it tries again.
 
 The payload is synthetic: byte *i* is `(LBA × 31 + i × 7) & 0xFF`.
+
+Protocol v1, in `exi-slave-1` and qemu_esp32 up to `8393f72`, armed the payload as a
+separate transaction after the header and signalled readiness only on INT.
 
 ## Running it
 
@@ -27,17 +43,22 @@ firmware/exi-slave/build.sh out                       # out/flash.bin (ESP-IDF s
 firmware/exi-slave/check.py out/flash.bin run --icount 2
 ```
 
-`check.py` boots the image with QEMU's `esp32s3.exi-host` (patch 0044) on a socket. Acting as
-the GameCube, it runs six reads at 27 MHz and checks:
+`check.py` boots the image with QEMU's `esp32s3.exi-host` (patches 0044 and 0047) on a
+socket. Acting as the GameCube, it runs reads under one chip select per session, with the
+host's `sel`/`clk`/`desel`: the header, polls until the status says ready, then the payload in
+that same session. Every third read first declines the ready payload. It checks:
 
 - every payload byte;
-- the status bytes;
-- INT going low, then high again;
-- the firmware's own report of each transfer's length.
+- the status bytes and their sequence numbers;
+- exactly 3 polls in the preparing state;
+- INT low while the payload is ready, and high again after;
+- the firmware's own reports: the full length of every read, and 64 bits for every decline.
 
-It prints each read's turnaround, from the header's last bit to INT low, in **virtual time**.
-With `--icount 2` that is instruction-counted (about 4 ns an instruction). It is not a
-measurement of a real ESP32-S3: real timing needs a board and a logic analyzer.
+It prints each read's turnaround, from the header session's CS high to the status that said
+ready, in **virtual time**. That includes the host's waits whenever it caught the slave
+between transactions. With `--icount 2` it is instruction-counted (about 4 ns an
+instruction). It is not a measurement of a real ESP32-S3: real timing needs a board and a
+logic analyzer.
 
 ## The EXI host
 
