@@ -67,5 +67,48 @@ la/la.py compare real.sr emulated.vcd ... --board my-board.json,traces.json
 adds to the pad, wire and analyzer capacitance. A few cm of trace is a pF or two; the jumper
 wire and the analyzer's input usually weigh more.
 
+## The nets in openEMS (emsim.py, optional)
+
+`emsim.py` builds a two-layer board's copper (tracks, pads, vias and KiCad's filled zones)
+over its stackup as an [openEMS](https://github.com/thliebig/openEMS-Project) FDTD model and
+solves a few chosen nets, each between two pads:
+
+```sh
+kicad/emsim.py board.kicad_pcb --net SP2_CLK=J1.4,J2.4 --net SP2_CS=J1.7,J2.7 \
+    --ground GND --geometry geometry.json          # the ports only: no openEMS
+kicad/emsim.py board.kicad_pcb --net ... --ground GND --res 0.15 --fmax 4e9 \
+    --out result.json --pins GPIO9=SP2_CLK --board-json lines.json
+kicad/emsim.py board.kicad_pcb --net ... --ground GND --result result.json ...   (reduce again)
+```
+
+- **Ports.** A 50 ohm lumped port at each pad, to the nearest reference copper (`--ground`,
+  one net or several) on the pad's layer, along x or y, the shortest way that crosses no
+  other net's copper. A port longer than the pour's clearance (to a far pour, across a
+  finger's length) adds about 1 nH/mm, which ends up in the net's effective values.
+- **What is modelled.** Only the chosen nets and the reference copper: other nets (a
+  supply held by decoupling capacitors that are not modelled) would be floating islands
+  ringing for tens of ns; they're listed under `nets_not_modelled`. Copper is zero-thickness
+  PEC at each layer's height, the dielectric lossy at fmax / 2.
+- **The solve.** One run per net, its first port excited (Gaussian, 0 to `--fmax`), every
+  port loaded. A board's two ground pours make a parallel-plate cavity whose GHz modes
+  decay slowly (Q ~ 1 / tan delta), so a run can stop at its step limit before the energy
+  falls 25 dB; the record (tens of ns) also limits the lowest frequency it resolves to a
+  few tens of MHz.
+- **The reduction.** Per net: S11 and S21 at 200 MHz, 500 MHz and 1 GHz, near- and far-end
+  coupling to each other net, and the net as a uniform line, Z0 and one-way delay td,
+  inverted from S11 and S21 over 200 MHz-1.5 GHz (`line_params`, checked on a closed-form
+  line in `test_emsim.py`). Pads and port inductance are folded in: they're effective
+  values. `--board-json` writes td as `delay_s` and td / Z0 as `c_trace` for la/pinsim.py.
+
+The openEMS modules come from openEMS-Project's `update_openEMS.sh PREFIX --python
+--disable-GUI` (Python modules in `PREFIX/venv`; set `LD_LIBRARY_PATH=PREFIX/lib`). A solve is
+12-14 min per net (1.6 M cells at 0.15 mm on a 37 x 19 mm board, 80-86 k steps to
+-25 dB, 140-180 MCells/s on four cores). openEMS's `Unused primitive (type: Polygon)` warnings
+are a via's pad lying wholly inside a pad or pour of the same copper at the same priority:
+harmless. Near-end coupling should come out the same driven from either net (S_ij = S_ji); a
+port that crosses a finger or ends on floating copper shows as a large S21 loss instead.
+Its results are derived values for that geometry, stackup and port choice, not
+measurements; CI runs `test_emsim.py` only, which needs no openEMS.
+
 Next (docs/stress-testing.md, 5): from those numbers and the routing (lengths, nets side
 by side, distance to the antenna) to bus-noise rates per net, and a KiCad action plugin.

@@ -126,6 +126,15 @@ def test_trace_capacitance_adds_to_the_pin():
     assert more == pytest.approx(base * 20 / 15, rel=1e-9)
 
 
+def test_line_delay_shifts_every_edge_after_the_first():
+    c = cap([(0, 0), (10e-6, 1), (20e-6, 0)], [(0, 1)], [(0, 2)])
+    plain = simulate_pin(c, "GPIO1", Board())
+    late = simulate_pin(c, "GPIO1", board(delay_s=260e-12))
+    assert late[0] == plain[0]
+    for a, b in zip(plain[1:], late[1:]):
+        assert b[0] - a[0] == pytest.approx(260e-12) and b[1] == a[1]
+
+
 def test_board_files_merge_pin_by_pin(tmp_path):
     a, b = tmp_path / "a.json", tmp_path / "b.json"
     a.write_text('{"threshold": 1.5, "pins": {"GPIO9": {"r_up": 4700}}}')
