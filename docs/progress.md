@@ -1,3 +1,32 @@
+## 2026-12-23 — exi-slave protocol v2: readiness by polling, payload in the same chip select
+
+`firmware/exi-slave` now speaks protocol v2 of AllTheFish's
+`docs/engineering/sp2-p4-bridge-contract.md`, and `version.txt` is `exi-slave-2`.
+
+- Every session starts with the 8-byte header/status exchange: `A7 F1`, seq, state.
+- A read is ready after 3 polls.
+- The slave then arms the status (ready) and the payload as one transaction, and the host
+  clocks the payload in the same chip select.
+- A host that declines (deselects after 8 bytes) gets the payload armed again.
+- INT still goes low while the payload is ready, but a host never needs it. Dolphin drives
+  EXI channel 2's interrupt from SP1, which is why v2 exists.
+- v1's separate payload transaction left a window between the header and the armed payload.
+
+`check.py` runs every session with the EXI host's `sel`/`clk`/`desel` (patch 0047) and
+declines every third ready payload.
+
+### Verification (local, 2026-12-23)
+
+- Built with ESP-IDF v6.1.1 (`espressif/idf:v6.1.1@sha256:2b4f966c…`); `flash.bin` sha256
+  `f2bec27d…68e0`.
+- `check.py --icount 2 --reads 24` at 27 MHz and at 1 MHz:
+  - all reads ok, each with exactly 3 preparing polls and the payload in the ready session;
+  - INT low while ready and released after;
+  - the firmware reports 24 of 24 full-length reads, and 8 of 8 declines at 64 bits.
+- Turnarounds are virtual time and include the host's 20 µs waits whenever the slave was
+  between transactions: not a latency figure.
+- Not shown: a real ESP32-S3, a real EXI host or Dolphin (that is AllTheFish P4's next step).
+
 ## 2026-12-23 — Persistent chip select on the EXI host (patch 0047)
 
 A GameCube host runs several EXI operations under one chip select and decides what to clock
