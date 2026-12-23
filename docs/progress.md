@@ -1,3 +1,10 @@
+## 2026-12-23 — PR #8 brought up to master (through PR #7): its patch is now 0049
+
+PR #7's patch became 0048 on top of master's 0045–0047. This branch's GPIO input-matrix patch, numbered 0046, is
+regenerated as `0049-esp32s3.gpio-route-pads-into-peripheral-input-matrix.patch` on top of 0001–0048, keeping
+its author, date and message; it applied with one hunk offset by a line. Local: the series 0001–0049 applies to
+BASE; every qtest in `espressif-qemu.yml` passes (24 suites, 108 tests, `peripheral_input_matrix` among them).
+
 ## 2026-12-23 — PR #7 brought up to master: its patch is now 0048
 
 master had gained its own 0045 (MWDT), 0046 and 0047, and `build.sh` applies patches in name order, so PR #7's
@@ -235,6 +242,70 @@ advertised maximum.
 The results remain emulator-only. No physical SPI edge timing, CS-abort, GameCube EXI
 arbitration/DMA, silicon GDMA prefetch/cache behavior, or board electrical qualification
 is established.
+
+## 2026-12-19 — GPIO matrix peripheral input routing (patch 0046)
+
+PR #8 is a **draft stacked follow-up** on [qemu_esp32 PR #7](https://github.com/HelaFaye/qemu_esp32/pull/7),
+which is itself stacked on PR #6. Branch: `feat/esp32s3-gpio-matrix-peripheral-inputs`.
+Code patch commit: `4e1e37b03f876f1c931520c2fb71f415da90cc55`; latest documentation head:
+`8af3a0083825f3c2ee95af91116dc05f680d3c8f`; base PR #7 head:
+`961b87a2aef4af36e889a736dbf95d5b27f541de`. PRs #6 and #7 remain open, non-draft and
+mergeable. No PR has been merged and the AllTheFish downstream emulator pin is unchanged.
+
+Patch 0046 exposes 256 named `sig-in` outputs for ESP32-S3 `GPIO_FUNCy_IN_SEL_CFG`.
+It resolves `FUNC_SEL[5:0]`, `SIG_IN_INV[6]`, `SIG_IN_SEL[7]`, matrix pads GPIO0–21 and
+GPIO26–48, constant high `0x38`, constant low `0x3c`, inversion and IO_MUX `FUN_IE`
+gating. The output is combinational; direct IO_MUX bypass and APB synchronizer/filter timing
+remain out of scope.
+
+The new qtest covers one-pad fan-out, input transitions, inversion, constants, `FUN_IE`
+disable/re-enable, GPIO48, unbonded GPIO22 and reserved selector values.
+
+**Patch application / validation history (preserve all attempts):**
+- Early attempts [50518588690](https://github.com/HelaFaye/qemu_esp32/actions/runs/50518588690),
+  [50519386480](https://github.com/HelaFaye/qemu_esp32/actions/runs/50519386480),
+  [50519410370](https://github.com/HelaFaye/qemu_esp32/actions/runs/50519410370),
+  [50520469484](https://github.com/HelaFaye/qemu_esp32/actions/runs/50520469484) and later
+  revisions failed at `git am` before QEMU compilation. The Python suite passed 89 tests with
+  2 skipped in 50520469484; that did not validate the C patch.
+- Root cause was cumulative patch-series context: the GPIO sources had also been modified by
+  0035 and 0039 in addition to 0001, 0002, 0029, 0038 and 0041. The patch runner now prints the
+  failed patch name, post-previous-patches GPIO sources, escaped whitespace and exact `.rej` hunks.
+- The corrected source-context patch is code commit
+  `4e1e37b03f876f1c931520c2fb71f415da90cc55`.
+- Code-head patch/build/QTest workflow
+  [50529153897](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529153897) **passed**.
+  Patch 0046 applied; QEMU compiled; `esp32s3-gpio-test` compiled and linked; new test
+  `ok 9 /xtensa/esp32s3/gpio/peripheral_input_matrix`; all five EXI-host tests passed
+  (buffer, single-descriptor DMA, chained descriptors, pending-reset/re-arm, wait/INT).
+  Reset reply in this run: `ok 1 11 t=9001`.
+- The same patch/build/QTest workflow on documentation heads
+  [50529397605](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529397605) and the
+  later branch head are part of the current PR head validation chain; 50529397605 completed green.
+- Legacy ESP-IDF 4.1 run [50529393561](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529393561)
+  passed on head `d6479179`.
+- Firmware in QEMU on code head `4e1e37b`, run
+  [50529153900](https://github.com/HelaFaye/qemu_esp32/actions/runs/50529153900), had the QEMU,
+  EXI-slave, T-Display-S3, Wi-Fi-start, T-Deck, MeshCore-bare and GPIO-validation jobs passed;
+  `gbagate` and `fault-injection` were in progress at last poll.
+- On current PR/doc head `8af3a0083825f3c2ee95af91116dc05f680d3c8f`, fresh checks are active:
+  [patch/build/QTests 50530053134](https://github.com/HelaFaye/qemu_esp32/actions/runs/50530053134),
+  [Espressif build/test 50530045660](https://github.com/HelaFaye/qemu_esp32/actions/runs/50530045660),
+  [firmware in QEMU 50530045680](https://github.com/HelaFaye/qemu_esp32/actions/runs/50530045680),
+  and [legacy ESP-IDF 4.1 50530046066](https://github.com/HelaFaye/qemu_esp32/actions/runs/50530046066).
+  Do not cancel these jobs; this is the current-head validation.
+- PR #8 stays a draft until these current-head companion checks finish and the results are reviewed.
+
+**Known limits:** patch 0046 models combinational GPIO-matrix input levels only. It does not
+implement APB sampling/synchronizer delays, direct IO_MUX peripheral input paths, a GP-SPI slave
+bit/edge state machine, or slave-side SCLK/MOSI/MISO/CS waveforms. The test-side EXI host remains
+a byte-framed GP-SPI master, not a GameCube EXI controller. No silicon timing or board-level
+qualification is implied.
+
+The AllTheFish downstream pin remains `4ebff77b4e4cc0c4a48f1fdd8ae4b034028569f8`. Integration
+order remains PR #6 first; retarget/revalidate PR #7 on master and merge it; then retarget/revalidate
+PR #8. Do not change the downstream pin before PR #6's exact merged master SHA passes the AllTheFish
+ESP-IDF v6.1.1 fixture.
 
 ## 2026-12-19 — GP-SPI slave reset and chained-DMA qtests (patch 0045)
 

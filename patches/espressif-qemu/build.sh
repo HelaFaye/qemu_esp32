@@ -55,7 +55,47 @@ git -C "$DIR" fetch -q --depth 1 origin "$COMMIT"
 # Work detached at the pinned base. Do not use checkout -B: that can move an
 # existing caller-owned branch named "patched" on every build.
 git -C "$DIR" checkout -q --detach "$COMMIT"
-git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$HERE"/*.patch
+# Apply in lexical series order so the failed patch is explicit in CI logs. On
+# failure, preserve the workspace and dump the exact post-previous-patches source
+# around the GPIO files that the patch series extends. This avoids guessing hunk
+# offsets from the upstream base when earlier patches also edit the same file.
+for PATCH in "$HERE"/*.patch; do
+    echo "Applying $(basename "$PATCH")"
+    if git -C "$DIR" -c user.name=build -c user.email=build@localhost am -q "$PATCH"; then
+        :
+    else
+        echo "error: failed applying $(basename "$PATCH") against the cumulative source tree" >&2
+        git -C "$DIR" status --short || true
+        if [ -f "$DIR/hw/gpio/esp32s3_gpio.c" ]; then
+            echo "===== post-previous-patches hw/gpio/esp32s3_gpio.c =====" >&2
+            nl -ba "$DIR/hw/gpio/esp32s3_gpio.c" | sed -n '180,235p;420,475p;495,530p;670,710p' >&2
+        fi
+        if [ -f "$DIR/include/hw/gpio/esp32s3_gpio.h" ]; then
+            echo "===== post-previous-patches include/hw/gpio/esp32s3_gpio.h =====" >&2
+            nl -ba "$DIR/include/hw/gpio/esp32s3_gpio.h" | sed -n '1,105p' >&2
+        fi
+        if [ -f "$DIR/tests/qtest/esp32s3-gpio-test.c" ]; then
+            echo "===== post-previous-patches tests/qtest/esp32s3-gpio-test.c =====" >&2
+            nl -ba "$DIR/tests/qtest/esp32s3-gpio-test.c" | sed -n '1,50p;315,350p' >&2
+            echo "===== escaped GPIO patch anchors =====" >&2
+            sed -n '208,219l;453l;511l;689l' "$DIR/hw/gpio/esp32s3_gpio.c" >&2
+            sed -n '23l;44l;52l;65l' "$DIR/include/hw/gpio/esp32s3_gpio.h" >&2
+            sed -n '11l;35l;328l;340l' "$DIR/tests/qtest/esp32s3-gpio-test.c" >&2
+        fi
+        # Show precisely which hunks reject after aborting the failed mail patch.
+        git -C "$DIR" am --abort >/dev/null 2>&1 || true
+        git -C "$DIR" apply --reject --whitespace=nowarn "$PATCH" || true
+        for REJECT in "$DIR/hw/gpio/esp32s3_gpio.c.rej" \
+                      "$DIR/include/hw/gpio/esp32s3_gpio.h.rej" \
+                      "$DIR/tests/qtest/esp32s3-gpio-test.c.rej"; do
+            if [ -f "$REJECT" ]; then
+                echo "===== rejected hunks: $REJECT =====" >&2
+                cat "$REJECT" >&2
+            fi
+        done
+        exit 1
+    fi
+done
 
 OPTS="--target-list=xtensa-softmmu --disable-werror --without-default-features --disable-docs"
 OPTS="$OPTS --enable-gcrypt --enable-slirp --enable-pixman"
