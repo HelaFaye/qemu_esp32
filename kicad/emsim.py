@@ -423,7 +423,7 @@ def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=1200
         for o, p in zip(objs, ports):
             sij = o.uf_ref / inc
             s["%s.%s" % (p["net"], p["end"])] = [(float(v.real), float(v.imag)) for v in sij]
-        runs[net] = {"f": f, "s": s}
+        runs[net] = {"f": f, "s": s, "engine": os.environ.get("OPENEMS_ENGINE", "fastest")}
     return {"settings": {"fmax_hz": fmax, "res_mm": res, "air_mm": air, "max_steps": max_steps,
                          "end_criteria": end_criteria, "boundary": "PML_8",
                          "excitation": "Gaussian, f0 = fc = fmax / 2",
@@ -534,6 +534,28 @@ def reduce(result, report_hz=(200e6, 500e6, 1e9), delay_band=(200e6, 1.5e9)):
     return out
 
 
+def merge(results):
+    """One result from several solves of the same model that excited different nets (for
+    example one process per engine, run at the same time). Inputs, settings and ports must
+    be the same; each net may come from one result only. Raises ValueError otherwise."""
+    if not results:
+        raise ValueError("nothing to merge")
+    first = results[0]
+    out = {"inputs": first.get("inputs"), "settings": first["settings"], "ports": first["ports"],
+           "runs": {}, "merged_from": []}
+    for i, r in enumerate(results):
+        for key in ("inputs", "settings", "ports"):
+            if r.get(key) != first.get(key):
+                raise ValueError("result %d differs from result 0 in %s: not the same model" % (i, key))
+        for net, run in r["runs"].items():
+            if net in out["runs"]:
+                raise ValueError("net %s is in more than one result" % net)
+            out["runs"][net] = run
+        out["merged_from"].append({"runs": sorted(r["runs"]),
+                                   "engines": sorted({run.get("engine", "?") for run in r["runs"].values()})})
+    return out
+
+
 def pin_board(reduced, pins, source):
     """la/pinsim.py's board JSON: per pin its net's line capacitance (c_trace, td / Z0) and
     one-way delay (delay_s). pins: {"GPIO9": "SP2_CLK", ...}"""
@@ -564,6 +586,8 @@ def main():
     ap.add_argument("--geometry", help="write the extracted geometry and ports and stop")
     ap.add_argument("--out", help="the JSON result (raw S-parameters and the reduction)")
     ap.add_argument("--result", help="reduce a saved --out result again instead of solving")
+    ap.add_argument("--merge", nargs="+", metavar="RESULT",
+                    help="merge saved --out results of one model whose runs excited different nets, then reduce")
     ap.add_argument("--pins", help="GPIO=NET pairs for --board-json, comma-separated")
     ap.add_argument("--board-json", help="write la/pinsim.py's per-pin c_trace and delay_s")
     a = ap.parse_args()
@@ -581,6 +605,8 @@ def main():
     for k in ("out", "geometry", "workdir", "result", "board_json"):        # openEMS changes the working directory
         if getattr(a, k):
             setattr(a, k, os.path.abspath(getattr(a, k)))
+    if a.merge:
+        a.merge = [os.path.abspath(m) for m in a.merge]
     if a.geometry:
         ports = {n: [port(geo, p, a.ground) for p in pads] for n, pads in nets.items()}
         json.dump({"sha256": geo["sha256"], "stackup": geo["stackup"],
@@ -590,10 +616,17 @@ def main():
                   open(a.geometry, "w"), indent=1)
         print(json.dumps(ports, indent=1))
         return 0
-    if a.result:
-        res = json.load(open(a.result))
-        if res["inputs"]["sha256"] != geo["sha256"]:
-            raise SystemExit("%s was solved for another version of the board" % a.result)
+    if a.result or a.merge:
+        paths = [a.result] if a.result else a.merge
+        loaded = [json.load(open(p)) for p in paths]
+        for p, r in zip(paths, loaded):
+            if r["inputs"]["sha256"] != geo["sha256"]:
+                raise SystemExit("%s was solved for another version of the board" % p)
+        try:
+            res = merge(loaded) if a.merge else loaded[0]
+        except ValueError as e:
+            raise SystemExit("--merge: %s" % e)
+        res.pop("reduced", None)
     else:
         res = solve(geo, nets, a.ground, a.workdir, a.fmax, a.res,
                     excite=a.excite.split(",") if a.excite else None)
