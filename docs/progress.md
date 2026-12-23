@@ -4,9 +4,10 @@ Branch `claude/emsim-merge`:
 - `emsim.py --merge` joins results of one model solved by several processes, each with
   its own `--excite` nets and engine. It refuses mismatched inputs, settings or ports, and
   a net that comes from more than one result.
-- Each run records openEMS's own timing report: engine, cells, steps, solver and wall
-  seconds, MCells/s, `EMSIM_DEVICE` and `EMSIM_ALONGSIDE`. The C++ core's stdout is teed,
-  so its progress still reaches the log.
+- Each run records its timing: cells, steps, timestep, solver seconds and MCells/s from
+  openEMS's own statistics file (`Run(..., dump_statistics=True)` writes
+  `openEMS_stats.txt`), plus engine, wall seconds, `EMSIM_DEVICE` and `EMSIM_ALONGSIDE`.
+  It no longer needs openEMS's console output.
 - `kicad/emsplan.py` builds per-device speed profiles from those records and plans
   net-to-device splits. It does an exhaustive search up to 20,000 assignments, then a
   greedy one, simulating each device's speed as others start and finish.

@@ -26,10 +26,12 @@ LAPTOP = {"devices": {
     "laptop-avx2": {"alone": CPU_ALONE, "with": {"laptop-gpu": CPU_WITH}, "overhead_s": 0.0},
     "laptop-gpu": {"alone": GPU_ALONE, "with": {"laptop-avx2": GPU_WITH}, "overhead_s": 0.0}}}
 
-LOG = """Create FDTD engine (CPU, cell runs + multi-threading, experimental)
-Running FDTD engine... this may take a while... grab a cup of coffee?!?
-[@       9s] Timestep:   769 || Speed: 140.8 MC/s
-Time for 80745 iterations with 1.58952e+06 cells : 298.883 sec
+STATS = """1589520	% number of cells
+1.42e-13	% timestep (s)
+80745	% number of iterations
+1.15e-08	% total numerical time (s)
+298.883	% simulation time (s)
+429410000.0	% speed (cells/s)
 """
 
 
@@ -40,27 +42,27 @@ def result(net, device, alongside, steps, solve_s, wall_s=None):
     return {"runs": {net: {"f": [], "s": {}, "timing": t}}}
 
 
-def test_parse_run_log_reads_openems_own_report():
-    t = emsim.parse_run_log(LOG)
-    assert t["engine_report"].startswith("CPU, cell runs")
-    assert (t["steps"], t["cells"], t["solve_s"]) == (80745, 1589520, 298.883)
-    assert t["mcells_per_s"] == pytest.approx(CELLS * 80745 / 298.883 / 1e6)
-    assert "hit_step_limit" not in t
-    assert emsim.parse_run_log("Warning: Max. number of timesteps was reached")["hit_step_limit"]
-    assert emsim.parse_run_log("") == {}
+def test_parse_stats_reads_openems_statistics_file():
+    t = emsim.parse_stats(STATS)
+    assert (t["cells"], t["steps"], t["solve_s"]) == (1589520, 80745, 298.883)
+    assert t["mcells_per_s"] == pytest.approx(429.41)
+    assert t["timestep_s"] == pytest.approx(1.42e-13)
+    assert emsim.parse_stats("") == {}
 
 
 def test_run_timing_takes_device_and_alongside_from_the_environment(monkeypatch):
     monkeypatch.setenv("OPENEMS_ENGINE", "cpu")
     monkeypatch.setenv("EMSIM_DEVICE", "laptop-avx2")
     monkeypatch.setenv("EMSIM_ALONGSIDE", "laptop-gpu,other")
-    t = emsim.run_timing(LOG, 300.4)
+    t = emsim.run_timing(STATS, 300.4)
     assert (t["engine"], t["device"], t["alongside"]) == ("cpu", "laptop-avx2", ["laptop-gpu", "other"])
     assert t["wall_s"] == 300.4 and t["steps"] == 80745
     monkeypatch.delenv("EMSIM_DEVICE")
     monkeypatch.delenv("EMSIM_ALONGSIDE")
-    t = emsim.run_timing(LOG, 1.0)
+    t = emsim.run_timing(STATS, 1.0, max_steps=80745)
     assert t["device"] == "cpu" and t["alongside"] == []
+    assert t["hit_step_limit"]
+    assert "hit_step_limit" not in emsim.run_timing(STATS, 1.0, max_steps=120000)
 
 
 def test_profile_takes_medians_alone_and_alongside():
@@ -132,11 +134,3 @@ def test_cli_profile_and_plan(tmp_path, capsys):
                          "--steps", "80000"]) == 0
     out = capsys.readouterr().out
     assert "recommendation: single device" in out and "cpu: --excite" in out
-
-
-def test_tee_captures_fd1_and_passes_it_through(capfd):
-    with emsim._Tee() as tee:
-        os.write(1, b"Time for 10 iterations with 1e+06 cells : 2.0 sec\n")
-    assert "Time for 10 iterations" in tee.text
-    assert "Time for 10 iterations" in capfd.readouterr().out
-    assert emsim.parse_run_log(tee.text)["mcells_per_s"] == pytest.approx(5.0)
