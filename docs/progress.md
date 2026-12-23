@@ -1,3 +1,11 @@
+## 2026-12-23 — PR #7 brought up to master: its patch is now 0048
+
+master had gained its own 0045 (MWDT), 0046 and 0047, and `build.sh` applies patches in name order, so PR #7's
+`0045-esp32s3-gpspi-slave-reset-and-gdma-chain-tests.patch` would have gone in before them. It is regenerated as
+`0048-esp32s3.gpspi-test-reset-recovery-and-GDMA-chains.patch` on top of 0001–0047, keeping its author, date and
+message; only the test-registration hunk needed redoing. Local: the series 0001–0048 applies to BASE;
+`esp32s3-exi-host-test` 9/9 (the two cases from this PR among them).
+
 ## 2026-12-23 — exi-slave protocol v2: readiness by polling, payload in the same chip select
 
 `firmware/exi-slave` now speaks protocol v2 of AllTheFish's
@@ -188,6 +196,99 @@ in QEMU (that repo's `docs/VALIDATION.md`). Patch 0045 adds a class flag set for
 - Not run locally: this repo's `firmware.yml` guests (meshcore-bare, gpio-validate, exi-slave,
   gbagate, T-Deck, T-Display-S3, …). With watchdogs now able to fire, a guest that starves its
   idle tasks in emulation could newly reset; that workflow runs on this branch's push.
+
+## 2026-12-19 — PR #7 exact-master-base CI passed
+
+PR [#6](https://github.com/HelaFaye/qemu_esp32/pull/6) is merged at
+`79ab3c1a3189337cf761bd5d4b4d9ea1d86e10ff`. PR
+[#7](https://github.com/HelaFaye/qemu_esp32/pull/7) has been retargeted to `master`, with
+base SHA exactly `79ab3c1a3189337cf761bd5d4b4d9ea1d86e10ff`. Current branch head:
+`4de6eac613e000b8c51843bf173e8c3251933de4`.
+
+The PR effective diff is limited to:
+- patch 0045, adding chained TX/RX GDMA descriptor and pending-reset/re-arm qtests;
+- `docs/plan.md`, `docs/progress.md`, `docs/testing.md`, and the patch catalogue.
+
+All current-head workflows passed:
+- PR Espressif patch/build/QTests [50532758027](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532758027).
+- Push Espressif patch/build/QTests [50532752937](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752937).
+- Firmware in QEMU [50532752981](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752981).
+- Legacy ESP-IDF 4.1 examples [50532752932](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752932).
+
+The exact-base QTest log confirms all five EXI-host cases: buffer, single-descriptor DMA,
+chained descriptors, pending-reset/re-arm and wait/INT. The current reset diagnostic and
+assertions prove that the GP-SPI completion timer is cancelled, no stale `TRANS_DONE` arrives
+after the old deadline, and a subsequent transfer succeeds. The test host's separate virtual
+CS timer still completes; this is not a physical mid-byte CS-abort test.
+
+AllTheFish's exact PR #6 downstream integration [50532005825](https://github.com/HelaFaye/AllTheFish/actions/runs/50532005825)
+also passed 24 synthetic two-phase reads at each of 27 MHz and 1 MHz using the exact QEMU PR #6
+merge SHA. Keep the AllTheFish pin on that #6 SHA until PR #7 merges and the exact resulting
+master SHA passes the downstream fixture.
+
+PR #7 is now eligible for integration review/merge. It has no submitted reviews or open review
+threads; no merge has been performed in this update. Its advertised 8 KiB EXI-host command
+limit still exceeds the 16,384-byte line buffer once command text is included. The current
+AllTheFish fixture is at most 1 KiB; track a focused bound fix before relying on the full
+advertised maximum.
+
+The results remain emulator-only. No physical SPI edge timing, CS-abort, GameCube EXI
+arbitration/DMA, silicon GDMA prefetch/cache behavior, or board electrical qualification
+is established.
+
+## 2026-12-19 — GP-SPI slave reset and chained-DMA qtests (patch 0045)
+
+A follow-up is stacked on qemu_esp32 PR #6, using branch
+`test/esp32s3-gpspi-reset-gdma-chains` based on PR #6 head
+`3a6d59fecc08c2dccb43605c591b084c81f8aa09`. It does not change PR #6 or the AllTheFish
+emulator pins.
+
+Patch 0045 extends `esp32s3-exi-host-test` with two regression cases:
+
+- Two linked TX descriptors (3 + 5 bytes) and two linked RX descriptors (5 + 11 byte
+  capacities) transfer an 8-byte frame across both boundaries. The last RX descriptor is
+  intentionally partial; the test checks copied bytes, untouched tail sentinel bytes,
+  descriptor lengths, owner clear and EOF writeback.
+- A one-byte transfer at 1 MHz is started, then `SOFT_RESET` is applied before the GP-SPI
+  completion deadline. The test verifies no stale `TRANS_DONE` appears after that deadline,
+  then re-arms the controller and verifies a fresh transfer completes.
+
+The pending-reset case cancels the **GP-SPI completion timer**; the independent test-host
+timer still completes the virtual CS interval and returns the byte. It is not a physical
+mid-byte CS-abort test. The descriptor test exercises the Espressif QEMU GDMA linked-list
+implementation at the pinned base in `patches/espressif-qemu/BASE`, not physical DMA
+prefetch or cache-coherency behavior.
+
+The first QEMU PR #7 run [50514441894](https://github.com/HelaFaye/qemu_esp32/actions/runs/50514441894)
+built the 45-patch tree successfully. Host tools and the buffer, single-descriptor GDMA, and
+chained-descriptor qtests passed; the pending-reset test failed its reply-prefix assertion.
+The log did not include the host reply. Patch 0045 was amended at
+`df521db2d9de53eccdba7be76a42138a3cb87ecd` to give QEMU a 50-microsecond host scheduling
+window to consume the chardev command before virtual time advances, and to print the actual
+reply if it fails again.
+
+The amended-head retry [50516495342](https://github.com/HelaFaye/qemu_esp32/actions/runs/50516495342)
+passed the full patch workflow: host tools, QEMU build, and all configured qtests. In
+`esp32s3-exi-host-test`, all five cases passed: buffer, single-descriptor DMA, chained
+descriptors, pending-reset/re-arm, and wait/INT. The reset test's diagnostic was
+`ok 1 11 t=8001`; it then verified that the cancelled completion did not later raise
+`TRANS_DONE` and that a fresh transfer completed after re-arm. The chardev scheduling window
+is therefore retained. This proves the virtual-model timer/state contract under qtest, not
+physical mid-byte CS abort or silicon timing.
+
+PR #7 is now ready for review, still stacked on PR #6. Merge PR #6 first; then retarget PR #7
+to `master` and rerun the full workflow against the resulting base.
+
+PR #6's previously green CI remains independent and unchanged. The AllTheFish KiCad job now
+passes with 223 stock symbol libraries, 155 stock footprint libraries, all 4 referenced symbol
+and 10 footprint nicknames resolved, matching 33 nets/143 pins, and a fresh A3 schematic PDF/SVG.
+Its report has 0 errors and 2 warnings, both `lib_symbol_mismatch` for Y1
+(`Device:Crystal_GND24`) and J2 (`Connector:Micro_SD_Card`); these symbol-copy differences
+still need comparison against the pinned KiCad 9.0.9 libraries before disposition. Artifact
+[17320612997](https://github.com/HelaFaye/AllTheFish/actions/runs/50514586664/artifacts/17320612997).
+The corrected-head AllTheFish platform run and earlier runtime-only jobs remain pending at this
+checkpoint. Do not update `firmware/sp2-exi/qemu_esp32.commit` until PR #6 is merged and its
+exact merge SHA passes the downstream fixture.
 
 ## 2026-12-19 — GP-SPI slave mode and test-side EXI host (patch 0044)
 

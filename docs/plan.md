@@ -1,3 +1,21 @@
+## 2026-12-19 — PR #7 exact-base integration gate
+
+PR #6 is merged at `79ab3c1a3189337cf761bd5d4b4d9ea1d86e10ff`; PR #7 is directly based
+on that master SHA and its exact-base CI passed on head `4de6eac613e000b8c51843bf173e8c3251933de4`.
+All four workflows passed: [PR patch/build/QTests 50532758027](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532758027),
+[push patch/build/QTests 50532752937](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752937),
+[firmware matrix 50532752981](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752981),
+and [legacy ESP-IDF 4.1 50532752932](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752932).
+All five EXI-host qtests passed, including chained descriptors and pending-reset/re-arm.
+
+PR #7 can proceed to integration review/merge. After merging, update the AllTheFish SP2 pin only
+to the exact resulting master SHA and require its ESP-IDF v6.1.1 fixture to pass 24 reads at 27 MHz
+and 24 at 1 MHz before claiming the new revision integrated. Keep the current #6 pin otherwise.
+
+The 8 KiB EXI-host command-limit/16 KiB line-buffer mismatch remains a separately tracked
+boundary issue; the AllTheFish fixture uses at most 1 KiB. Emulator results do not establish
+physical CS-abort, EXI timing, DMA/cache coherence, or electrical behavior.
+
 # Plan
 
 What comes next for the emulated boards, in order. Each item is done when real firmware
@@ -47,6 +65,22 @@ Patch-series source: `patches/espressif-qemu/0031-i2spi-fan-hub-ready-input-and-
 The authoritative device test remains `esp32s3-i2spi-test`, which now includes a dedicated
 fan-hub READY test. CI evidence and remaining boundaries are tracked in
 [`progress.md](progress.md).
+
+## 2.6 ESP32-S3 GP-SPI slave transport
+
+Patch 0044 adds a low-level GP-SPI2/3 slave model and a test-side host. This is distinct
+from the application-level I2SPI fan-hub protocol in section 2.5: it models one CS-framed
+full-duplex SPI transfer into or out of the ESP32-S3, not a queued application endpoint.
+
+| Item | State | Done when |
+|---|---|---|
+| GP-SPI slave register/buffer/GDMA path and test-side EXI host (patch 0044) | Implemented; initial QEMU and firmware CI passed | Real ESP-IDF slave firmware runs the synthetic two-phase exchange against the model; current coverage and limits are in `docs/progress.md`. |
+| Linked GDMA descriptor boundaries, partial RX descriptor writeback, reset during pending completion and re-arm (patch 0045) | **Exact-master-base CI passed; PR #7 ready for integration review** | Qtests cover chained TX/RX descriptors, data continuity across boundaries, partial RX writeback, reset cancellation of the pending GP-SPI completion, and successful re-arm. PR workflow [50532758027](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532758027), push workflow [50532752937](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752937), firmware matrix [50532752981](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752981), and legacy ESP-IDF [50532752932](https://github.com/HelaFaye/qemu_esp32/actions/runs/50532752932) all passed on head `4de6eac`; PR #7 is based on master SHA `79ab3c1a`. After PR #7 merges, validate its exact merge SHA in AllTheFish before advancing that pin. |
+| GP-SPI slave pin waveforms (SCLK, MOSI, MISO, CS) | To do | Emit slave-side edges into the logic analyzer and compare an actual ESP32-S3 capture; do not infer edge timing from byte-level qtests. |
+
+**Boundary:** the EXI host remains a test-side GP-SPI master, not a GameCube EXI controller.
+These qtests establish emulator state/descriptor behavior only. They do not validate the
+GameCube bus, electrical idle/drive behavior, EXI address/arbitration/DMA or silicon timing.
 
 ## 3. ESP-SDR: the radio as a software-defined radio
 
