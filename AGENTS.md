@@ -12,6 +12,7 @@ These shared rules apply throughout this repository. More-specific nested AGENTS
 - Prefer the smallest fix for a demonstrated problem. Follow existing architecture, APIs, naming, formatting, resource, timing, and compatibility constraints; avoid speculative abstractions and unrelated cleanup.
 - Do not invent measurements, pinouts, register meanings, protocol behavior, supported versions, or performance results. Label facts, measurements, derived values, estimates, hypotheses, and plans distinctly.
 - Before changing APIs, wire/file formats, binary layouts, persistent data, or cross-repository contracts, identify consumers and compatibility/migration consequences.
+- Keep one authoritative implementation of each model, codec, or controller. A port to another language or runtime stays under parity tests on shared fixtures, with the tolerance stated.
 - Add focused regression coverage for confirmed bugs. Keep unrelated refactors separate.
 
 ## 3. Plans, progress, and handoffs
@@ -35,6 +36,7 @@ These shared rules apply throughout this repository. More-specific nested AGENTS
 - When an existing workflow has the right trigger and purpose, add the check as a step, job, matrix entry, or reusable-workflow call. Do not duplicate triggers or repeat setup/build/test work in a separate workflow.
 - Add a separate workflow only for a genuinely distinct trigger, permission boundary, schedule, runtime/isolation need, or lifecycle that materially benefits from separation; document why.
 - Add deterministic regression tests and CI for reproducible defects. Use fixtures/mocks for external services/hardware; routine CI must not depend on live endpoints or destructive device operations.
+- CI gates must not depend on wall-clock timing, host load, or unseeded randomness. Use fixed seeds, recorded fixtures, and stated numerical tolerances; report timing and performance measurements without gating on them.
 - For non-x86 targets, use an appropriate emulator, cross-toolchain, container, or correctly configured self-hosted runner. Keep hardware and long performance runs separate from fast regression gates.
 - Verify the workflow on the actual PR/branch head and inspect logs/artifacts. A workflow file or queued job is not a passing test.
 
@@ -50,7 +52,9 @@ Applies to forks and to copied/vendored code, submodules, patches, generated cod
 ## 7. Provenance, safety, terminal and Git discipline
 - Retain provenance for technical claims: source/path/commit, datasheet revision/page, firmware/model hash, tool version, setup, reproducible command, units, and uncertainty.
 - Separate raw observations from interpretation. Preserve negative results and contradictions; resolve or label them unresolved.
+- Treat raw captures, measurements, and source files as immutable once recorded. Derive results into separate files with a reproducible script, recording input hashes, tool versions, and conditions; never edit a raw file to change an analysis.
 - Do not commit credentials, private keys, proprietary firmware/BIOS, copyrighted ROMs/assets, private device data, or excluded generated files. Prefer synthetic fixtures and documented local inputs.
+- A public download link is not a licence. Check redistribution terms before committing third-party CAD, datasheets, datasets, or media; otherwise record the source URL and hash and keep the file local. Do not commit audio/video recordings, specimen photographs, or serial numbers unless their owner has cleared them.
 - Default physical/destructive operations to read-only/simulation. Require explicit authorization for flashing, writes, calibration, high-current or irreversible actions; record target, operation, safe state, and recovery path.
 - Prefer short sequential terminal commands with visible output. Avoid opaque multi-step shell chains; do not use `set -e`, `exec`, or `exit` to conceal/bundle failures. Verify command paths, capitalization, options, branch names, and tool versions. Never force-push shared history.
 - Review the final diff, status, generated files, and test results before reporting.
@@ -58,6 +62,7 @@ Applies to forks and to copied/vendored code, submodules, patches, generated cod
 ## 8. Keep AGENTS.md current as the project evolves
 - Treat this file as a living set of operational instructions, not a one-time policy snapshot. When work reveals a durable project-specific rule, corrected path or command, new build/test entry point, changed dependency/upstream relationship, emulator limitation, hardware constraint, recurring failure, security boundary, or useful workflow preference, assess whether AGENTS.md should be updated.
 - Update the narrowest applicable AGENTS.md in the same workstream/session once the change is verified. Put subtree-specific rules in the relevant nested file; put repository-wide rules at the root. Do not duplicate a rule across files when inheritance already covers it.
+- Keep branch focus, scope, and status in that branch's plan, progress, or handoff documents. A branch may append a short branch-focus section after the project-specific rules, but must not carry a modified copy of the shared sections; change shared sections on the default branch first.
 - Keep instructions evidence-based and actionable. Prefer a concise rule and a pointer to the authoritative design/procedure document over copying large explanations or volatile status into AGENTS.md.
 - Remove or revise obsolete, contradicted, overly broad, or disproven instructions when new evidence supersedes them. Check the rest of the file and relevant nested guidance for conflicts before editing.
 - Do not add one-off task notes, guesses, personal commentary, or temporary debugging steps. Record transient findings in progress/handoff docs instead.

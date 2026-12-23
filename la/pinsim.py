@@ -41,6 +41,10 @@ DEFAULTS = {
     # F: the board's trace from the chip to the probe point, added to c_pin; per pin, from
     # kicad/rfcheck.py --board-json (circuitRF's Z0 and length)
     "c_trace": 0.0,
+    # s: the trace's one-way propagation delay from the pad to the probe point, added to
+    # every edge after the first; per pin, from kicad/emsim.py --board-json (openEMS: the
+    # net's effective td). Its line capacitance td / Z0 comes as c_trace with it
+    "delay_s": 0.0,
     # per-pin overrides and the board's own resistors: {"GPIO9": {"r_up": 4700}, ...}
     "pins": {},
 }
@@ -156,6 +160,9 @@ def simulate_pin(cap, name, board, end=None):
                 seen = 1 - seen
                 out.append((t + dt, seen))
             v = vt + (v - vt) * math.exp(-(t_next - t) / tau)
+    delay = p.get("delay_s", 0.0) or 0.0
+    if delay:
+        out = [out[0]] + [(min(t + delay, end), lv) for t, lv in out[1:]]
     return out
 
 

@@ -1,0 +1,167 @@
+From d83390648d1c193ceaaa30817f77625e8a292f7c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 19:31:41 +0000
+Subject: [PATCH 46/46] esp32s3.gpspi: slave DATA_BITLEN reports short
+ transfers as received
+
+SLAVE1.DATA_BITLEN took the bits received less one for every slave
+transfer. ESP-IDF's spi_slave_hal_store_result() adds that bit back only
+when the register reads the armed length less one, and its comment says
+a shorter transfer reports the bits received, so the driver gave 15 for
+a 16-bit partial transfer instead of its documented trans_len of 16.
+
+Take the armed length from the TX DMA chain: once a transfer reaches it,
+DATA_BITLEN is the armed length less one (also when the master clocks
+more, so trans_len reads the length as ESP-IDF documents); a shorter
+transfer reports the bits received. Without a TX DMA chain (W0-W15) a
+transfer still counts as complete. This follows the driver's documented
+contract; it has not been checked against an ESP32-S3.
+
+Test: exi-host DMA cases for short (64), complete (127) and over-length
+(127) transfers against a 16-byte armed chain.
+---
+ hw/ssi/esp32s3_gpspi.c              | 23 ++++++++++++----
+ include/hw/ssi/esp32s3_gpspi.h      |  1 +
+ tests/qtest/esp32s3-exi-host-test.c | 42 ++++++++++++++++++++++++++++-
+ 3 files changed, 60 insertions(+), 6 deletions(-)
+
+diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
+index e1d44bf..5bc7197 100644
+--- a/hw/ssi/esp32s3_gpspi.c
++++ b/hw/ssi/esp32s3_gpspi.c
+@@ -22,9 +22,10 @@
+  * them). Received bytes go to the GDMA
+  * (DMA_CONF.DMA_RX_ENA) or W0-W15, bytes to send come from the GDMA (DMA_TX_ENA) or W0-W15,
+  * MSB first unless the bit-order bits say otherwise. When CS goes high, SLAVE1.DATA_BITLEN
+- * takes the bits received less one (what ESP-IDF's spi_slave_hal_store_result() expects of a
+- * complete transfer; short transfers are not checked against the chip), CMD.USR clears and
+- * TRANS_DONE (with the DMA/buffer done bits) is raised.
++ * takes the armed length less one once the transfer reaches it (the TX DMA chain's length; a
++ * transfer counts as complete without one), or the bits received for a shorter transfer, as
++ * ESP-IDF's spi_slave_hal_store_result() expects (not checked against the chip); CMD.USR clears
++ * and TRANS_DONE (with the DMA/buffer done bits) is raised.
+  * Assumptions, not from the TRM: a transfer while the slave isn't armed is ignored and the
+  * master reads 0xFF; past the end of the TX DMA data the slave sends 0xFF. The slave's pins
+  * aren't drawn on the logic analyzer.
+@@ -407,7 +408,15 @@ static void transaction_done(void *opaque)
+         set_cs(s, false);
+     }
+     if (s->slave & SLAVE_MODE) {
+-        s->slave1 = (s->slave1 & ~SLAVE1_DATA_BITLEN) | ((s->slave_bits - 1) & SLAVE1_DATA_BITLEN);
++        /* As ESP-IDF's spi_slave_hal_store_result() expects: length - 1 once the armed length is
++         * reached (and at most that, so trans_len reads the length when the master clocks more),
++         * the bits received for a shorter transfer. The armed length is known only from the TX
++         * DMA chain; without one (W0-W15) a transfer counts as complete. */
++        uint32_t bits = s->slave_bits;
++        if (!s->slave_armed_bits || bits >= s->slave_armed_bits) {
++            bits = (s->slave_armed_bits ? s->slave_armed_bits : bits) - 1;
++        }
++        s->slave1 = (s->slave1 & ~SLAVE1_DATA_BITLEN) | (bits & SLAVE1_DATA_BITLEN);
+     }
+     s->cmd &= ~CMD_USR;
+     s->int_raw |= done;
+@@ -460,13 +469,16 @@ bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uin
+     const bool rx_dma = s->dma_conf & DMA_CONF_RX_ENA;
+     const GdmaPeripheral periph = s->port == 2 ? GDMA_SPI2 : GDMA_SPI3;
+     uint32_t chan;
++    s->slave_armed_bits = 0;
+ 
+     /* Both directions, whatever USER.USR_MOSI/USR_MISO say: those are master phases. ESP-IDF
+      * v5.5's slave HAL leaves them clear and v6.1's sets them; both expect full duplex */
+     {
+         if (tx_dma) {
+             if (s->gdma && esp_gdma_get_channel_periph(s->gdma, periph, ESP_GDMA_OUT_IDX, &chan)) {
+-                uint32_t have = MIN(esp_gdma_out_chain_length(s->gdma, chan), n);
++                uint32_t armed = esp_gdma_out_chain_length(s->gdma, chan);
++                s->slave_armed_bits = MIN((uint64_t)armed * 8, SLAVE1_DATA_BITLEN + 1);
++                uint32_t have = MIN(armed, n);
+                 if (have && !esp_gdma_read_channel(s->gdma, chan, miso, have)) {
+                     qemu_log_mask(LOG_GUEST_ERROR, "esp32s3.spi%u: no slave TX DMA data\n", s->port);
+                 }
+@@ -584,6 +596,7 @@ static void esp32s3_gpspi_reset_hold(Object *obj, ResetType type)
+     wire_stop(s);
+     s->release_cs = false;
+     s->slave_bits = 0;
++    s->slave_armed_bits = 0;
+     s->cmd = s->addr = s->ctrl = 0;
+     s->clock = 0x80003043;              /* Reset values from the TRM */
+     s->user = 0x800000C0;
+diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
+index ff45ec0..726e213 100644
+--- a/include/hw/ssi/esp32s3_gpspi.h
++++ b/include/hw/ssi/esp32s3_gpspi.h
+@@ -57,6 +57,7 @@ struct ESP32S3GPSPIState {
+     bool wire_cpol, wire_cpha;
+     bool release_cs;                    /* at the end of the transaction under way */
+     uint32_t slave_bits;                /* slave mode: bits in the transfer under way */
++    uint32_t slave_armed_bits;          /* slave mode: TX DMA chain length in bits, 0 if none */
+ };
+ 
+ /*
+diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-test.c
+index 00e46dd..03b77c0 100644
+--- a/tests/qtest/esp32s3-exi-host-test.c
++++ b/tests/qtest/esp32s3-exi-host-test.c
+@@ -174,11 +174,50 @@ static void test_dma(void)
+     qtest_memread(qts, rx_buf, rx, 8);
+     const uint8_t want[8] = { 0x10, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00 };
+     g_assert_cmpmem(rx, 8, want, 8);
+-    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 63);
++    /* 8 of the 16 armed bytes: a short transfer reports the bits received */
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 64);
+     g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
+     stop(&h);
+ }
+ 
++/* DATA_BITLEN against the armed 16-byte TX chain: complete and over-length transfers read 127 */
++static void dma_arm(QTestState *qts)
++{
++    const uint32_t tx_desc = 0x3FCA0000, rx_desc = 0x3FCA0010;
++    const uint32_t tx_buf = 0x3FCA0100, rx_buf = 0x3FCA0200;
++    qtest_memset(qts, tx_buf, 0x5A, 32);
++    qtest_writel(qts, tx_desc, BIT(31) | BIT(30) | (16 << 12) | 16);
++    qtest_writel(qts, tx_desc + 4, tx_buf);
++    qtest_writel(qts, tx_desc + 8, 0);
++    qtest_writel(qts, rx_desc, BIT(31) | (0 << 12) | 32);
++    qtest_writel(qts, rx_desc + 4, rx_buf);
++    qtest_writel(qts, rx_desc + 8, 0);
++    qtest_writel(qts, GDMA_OUT(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_IN(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_OUT(0, LINK), (tx_desc & 0xFFFFF) | OUT_LINK_START);
++    qtest_writel(qts, GDMA_IN(0, LINK), (rx_desc & 0xFFFFF) | IN_LINK_START);
++    qtest_writel(qts, SPI_DMA_CONF, BIT(27) | BIT(28));
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++}
++
++static void test_dma_bitlen(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    slave_setup(qts);
++    dma_arm(qts);
++    g_autofree char *full = ask(&h, "xfer 27000000 00112233445566778899aabbccddeeff");
++    g_assert(g_str_has_prefix(full, "ok 1 "));
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 127);
++    slave_setup(qts);
++    dma_arm(qts);
++    g_autofree char *over = ask(&h, "xfer 27000000 00112233445566778899aabbccddeeff00112233");
++    g_assert(g_str_has_prefix(over, "ok 1 "));
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 127);
++    stop(&h);
++}
++
+ /* Virtual time passes for "wait"; INT follows the pin */
+ static void test_wait_and_int(void)
+ {
+@@ -211,6 +250,7 @@ int main(int argc, char **argv)
+     g_test_init(&argc, &argv, NULL);
+     qtest_add_func("/esp32s3/exi-host/buffer", test_buffer);
+     qtest_add_func("/esp32s3/exi-host/dma", test_dma);
++    qtest_add_func("/esp32s3/exi-host/dma-bitlen", test_dma_bitlen);
+     qtest_add_func("/esp32s3/exi-host/wait-and-int", test_wait_and_int);
+     return g_test_run();
+ }
+-- 
+2.43.0
+
