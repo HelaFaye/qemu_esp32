@@ -128,6 +128,10 @@ A board can be written by hand in `firmware/boards.py`, or read from the design:
   lengths, which nets run side by side and for how long, distances to the radio's
   antenna and feed, ground pour. These set the EMI model's rates per net (2) and the
   radio's antenna placement (1).
+- **Nets in openEMS (exists: `kicad/emsim.py`, optional).** A FDTD solve of chosen nets
+  between two pads gives S-parameters, each net as a line (Z0, one-way delay) and the
+  coupling between them; `--board-json` hands the delay and the line's capacitance to
+  `la/pinsim.py` (`delay_s`, `c_trace`). Derived values for that geometry, not measurements.
 - **A KiCad plugin.** An action plugin in the PCB editor that exports the board, starts
   the emulation with a chosen firmware image and stress profile, and shows the results
   (serial output, screens, failures) without leaving KiCad.
@@ -140,4 +144,4 @@ A board can be written by hand in `firmware/boards.py`, or read from the design:
 | Bus and pin errors | Bit flips (SPI, I2C), lost ACKs, pin glitches | Stuck lines, UART errors, SD CRC errors, noise tied to events |
 | Supply | Brown-out detector, power cuts, parts on their own supply | Flash power-down in a dip, cuts mid-program/erase, outputs of unpowered parts |
 | Glitches | Skips, register and memory faults at an instruction; campaigns | Faults by time and probability, multiple faults |
-| KiCad | Boards from a `.kicad_pcb` or netlist | Error rates from the routing; a KiCad action plugin |
+| KiCad | Boards from a `.kicad_pcb` or netlist; nets solved in openEMS (`kicad/emsim.py`) into pin delay and capacitance | Error rates from the routing and the solved coupling; a KiCad action plugin |
