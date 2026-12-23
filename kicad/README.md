@@ -79,6 +79,7 @@ kicad/emsim.py board.kicad_pcb --net SP2_CLK=J1.4,J2.4 --net SP2_CS=J1.7,J2.7 \
 kicad/emsim.py board.kicad_pcb --net ... --ground GND --res 0.15 --fmax 4e9 \
     --out result.json --pins GPIO9=SP2_CLK --board-json lines.json
 kicad/emsim.py board.kicad_pcb --net ... --ground GND --result result.json ...   (reduce again)
+kicad/emsim.py board.kicad_pcb --net ... --ground GND --merge a.json b.json --out all.json
 ```
 
 - **Ports.** A 50 ohm lumped port at each pad, to the nearest reference copper (`--ground`,
@@ -99,6 +100,21 @@ kicad/emsim.py board.kicad_pcb --net ... --ground GND --result result.json ...  
   inverted from S11 and S21 over 200 MHz-1.5 GHz (`line_params`, checked on a closed-form
   line in `test_emsim.py`). Pads and port inductance are folded in: they're effective
   values. `--board-json` writes td as `delay_s` and td / Z0 as `c_trace` for la/pinsim.py.
+- **Timing and split planning.** Each run records openEMS's own statistics
+  (`openEMS_stats.txt`, from `dump_statistics`): cells, steps, solver seconds, MCells/s, the engine, plus `EMSIM_DEVICE` (a device name of your choosing; no
+  host name is recorded) and `EMSIM_ALONGSIDE` (the devices solving at the same time).
+  `kicad/emsplan.py profile` turns runs into per-device speeds, alone and alongside each
+  other device. `kicad/emsplan.py plan` simulates every assignment of nets to devices, each
+  device's speed following which others are busy, and recommends a split only when it beats
+  the fastest single device by more than `--noise` (default 10%). An unmeasured pairing is
+  refused unless `--assume-independent`. On a Ryzen 7 7730U APU the AVX2 engine and the
+  integrated GPU share the memory bus: together they were 9% slower than AVX2 alone, which
+  `test_emsplan.py` reproduces.
+- **Splitting a solve.** Every net's run is independent, so several processes can solve one
+  model at once, each with `--excite` naming its nets and its own engine (`OPENEMS_ENGINE`,
+  for example `cpu` for the AVX2 engine in one process and `gpu` in another). `--merge`
+  joins their results: inputs, settings and ports must match, each net may come from one
+  result only, and each run records the engine that solved it.
 
 The openEMS modules come from openEMS-Project's `update_openEMS.sh PREFIX --python
 --disable-GUI` (Python modules in `PREFIX/venv`; set `LD_LIBRARY_PATH=PREFIX/lib`). A solve is

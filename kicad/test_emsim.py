@@ -159,6 +159,31 @@ def test_reduce_and_pin_board():
         emsim.pin_board(red, {"GPIO1": "MISSING"}, "test")
 
 
+def test_merge_joins_runs_of_one_model_and_refuses_mismatches():
+    f = [1e7 * k for k in range(1, 401)]
+    a_s11, a_s21 = ideal_line(f, 80.0, 260e-12)
+    b_s11, b_s21 = ideal_line(f, 95.0, 230e-12)
+    tiny = [(1e-3, 0.0)] * len(f)
+    common = {"inputs": {"sha256": "x", "nets": {"A": ["J1.1", "J2.1"], "B": ["J1.2", "J2.2"]}},
+              "settings": {"res_mm": 0.15}, "ports": [{"net": "A"}, {"net": "B"}]}
+    ra = dict(common, runs={"A": {"f": f, "s": {"A.near": a_s11, "A.far": a_s21,
+                                                "B.near": tiny, "B.far": tiny}, "engine": "cpu"}})
+    rb = dict(common, runs={"B": {"f": f, "s": {"B.near": b_s11, "B.far": b_s21,
+                                                "A.near": tiny, "A.far": tiny}, "engine": "gpu"}})
+    m = emsim.merge([ra, rb])
+    assert sorted(m["runs"]) == ["A", "B"]
+    assert [x["engines"] for x in m["merged_from"]] == [["cpu"], ["gpu"]]
+    red = emsim.reduce(m)
+    assert red["A"]["line"]["z0_ohm"] == pytest.approx(80.0, rel=1e-6)
+    assert red["B"]["line"]["z0_ohm"] == pytest.approx(95.0, rel=1e-6)
+    with pytest.raises(ValueError, match="more than one result"):
+        emsim.merge([ra, ra])
+    with pytest.raises(ValueError, match="settings"):
+        emsim.merge([ra, dict(rb, settings={"res_mm": 0.1})])
+    with pytest.raises(ValueError, match="ports"):
+        emsim.merge([ra, dict(rb, ports=[{"net": "A"}])])
+
+
 def test_a_board_without_stackup_or_with_inner_layers_is_refused(tmp_path):
     p = tmp_path / "no.kicad_pcb"
     p.write_text(BOARD.replace("(setup (stackup", "(setup (nostack"))
