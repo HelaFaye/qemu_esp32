@@ -1,3 +1,29 @@
+## 2026-12-23 — Persistent chip select on the EXI host (patch 0047)
+
+A GameCube host runs several EXI operations under one chip select and decides what to clock
+next from what came back: the status bytes first, then the payload. `esp32s3.exi-host`
+framed exactly one transaction per `xfer`, so a Dolphin EXI session (AllTheFish P4, the
+Dolphin ↔ QEMU bridge) could not be expressed. Patch 0047:
+- adds `sel`, `clk HZ HEX` and `desel`;
+- splits the GP-SPI slave transfer into select, clock and deselect:
+  - select takes the armed TX data once, because the GDMA model reads from a chain's head
+    on every call;
+  - deselect delivers the received bytes and raises TRANS_DONE with `DATA_BITLEN` from the
+    bits clocked;
+- makes `xfer` select, clock and deselect, so it behaves as before.
+
+### Verification (local, 2026-12-23)
+
+- The series 0001–0047 applies to `BASE` and gives the tree that was built and tested.
+- `esp32s3-exi-host-test`: 7/7. The 4 existing cases are unchanged. The 3 new ones cover a
+  16-byte transaction clocked as 4 + 4 + 8 bytes, a short session, and an unarmed select and
+  misuse.
+- Every qtest in `espressif-qemu.yml`: 24 suites, 105 tests, all passing.
+- `firmware/exi-slave` (ESP-IDF v6.1.1 image), `check.py --icount 2 --reads 24` at 27 MHz and
+  1 MHz: all reads ok, 24 of 24 at the full length.
+- Not shown: anything about a real EXI host or ESP32-S3; the slave's partial-session
+  behaviour follows the driver contract and has not been checked against the chip.
+
 ## 2026-12-23 — emsim: merge, run timing; emsplan.py split planner
 
 Branch `claude/emsim-merge`:
