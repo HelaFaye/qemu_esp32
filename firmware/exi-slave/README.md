@@ -51,6 +51,9 @@ chardev:
 | `int` | `int L` |
 | `waitint L NS` | `int L t=T`, or `timeout t=T` |
 | `time` | `time T` |
+| `sel` | `ok A t=T`: CS low, for a transaction clocked in pieces (patch 0047) |
+| `clk HZ HEX` | `ok HEX t=T`: HEX's bytes clocked with CS kept low |
+| `desel` | `ok BITS t=T`: CS high; answered after the slave's TRANS_DONE |
 
 T is the virtual time in ns of the answer's event. The master's pins aren't drawn on the logic
 analyzer.
