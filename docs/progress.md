@@ -1,3 +1,202 @@
+## 2026-12-23 — PR #7 brought up to master: its patch is now 0048
+
+master had gained its own 0045 (MWDT), 0046 and 0047, and `build.sh` applies patches in name order, so PR #7's
+`0045-esp32s3-gpspi-slave-reset-and-gdma-chain-tests.patch` would have gone in before them. It is regenerated as
+`0048-esp32s3.gpspi-test-reset-recovery-and-GDMA-chains.patch` on top of 0001–0047, keeping its author, date and
+message; only the test-registration hunk needed redoing. Local: the series 0001–0048 applies to BASE;
+`esp32s3-exi-host-test` 9/9 (the two cases from this PR among them).
+
+## 2026-12-23 — exi-slave protocol v2: readiness by polling, payload in the same chip select
+
+`firmware/exi-slave` now speaks protocol v2 of AllTheFish's
+`docs/engineering/sp2-p4-bridge-contract.md`, and `version.txt` is `exi-slave-2`.
+
+- Every session starts with the 8-byte header/status exchange: `A7 F1`, seq, state.
+- A read is ready after 3 polls.
+- The slave then arms the status (ready) and the payload as one transaction, and the host
+  clocks the payload in the same chip select.
+- A host that declines (deselects after 8 bytes) gets the payload armed again.
+- INT still goes low while the payload is ready, but a host never needs it. Dolphin drives
+  EXI channel 2's interrupt from SP1, which is why v2 exists.
+- v1's separate payload transaction left a window between the header and the armed payload.
+
+`check.py` runs every session with the EXI host's `sel`/`clk`/`desel` (patch 0047) and
+declines every third ready payload.
+
+### Verification (local, 2026-12-23)
+
+- Built with ESP-IDF v6.1.1 (`espressif/idf:v6.1.1@sha256:2b4f966c…`); `flash.bin` sha256
+  `f2bec27d…68e0`.
+- `check.py --icount 2 --reads 24` at 27 MHz and at 1 MHz:
+  - all reads ok, each with exactly 3 preparing polls and the payload in the ready session;
+  - INT low while ready and released after;
+  - the firmware reports 24 of 24 full-length reads, and 8 of 8 declines at 64 bits.
+- Turnarounds are virtual time and include the host's 20 µs waits whenever the slave was
+  between transactions: not a latency figure.
+- Not shown: a real ESP32-S3, a real EXI host or Dolphin (that is AllTheFish P4's next step).
+
+## 2026-12-23 — Persistent chip select on the EXI host (patch 0047)
+
+A GameCube host runs several EXI operations under one chip select and decides what to clock
+next from what came back: the status bytes first, then the payload. `esp32s3.exi-host`
+framed exactly one transaction per `xfer`, so a Dolphin EXI session (AllTheFish P4, the
+Dolphin ↔ QEMU bridge) could not be expressed. Patch 0047:
+- adds `sel`, `clk HZ HEX` and `desel`;
+- splits the GP-SPI slave transfer into select, clock and deselect:
+  - select takes the armed TX data once, because the GDMA model reads from a chain's head
+    on every call;
+  - deselect delivers the received bytes and raises TRANS_DONE with `DATA_BITLEN` from the
+    bits clocked;
+- makes `xfer` select, clock and deselect, so it behaves as before.
+
+### Verification (local, 2026-12-23)
+
+- The series 0001–0047 applies to `BASE` and gives the tree that was built and tested.
+- `esp32s3-exi-host-test`: 7/7. The 4 existing cases are unchanged. The 3 new ones cover a
+  16-byte transaction clocked as 4 + 4 + 8 bytes, a short session, and an unarmed select and
+  misuse.
+- Every qtest in `espressif-qemu.yml`: 24 suites, 105 tests, all passing.
+- `firmware/exi-slave` (ESP-IDF v6.1.1 image), `check.py --icount 2 --reads 24` at 27 MHz and
+  1 MHz: all reads ok, 24 of 24 at the full length.
+- Not shown: anything about a real EXI host or ESP32-S3; the slave's partial-session
+  behaviour follows the driver contract and has not been checked against the chip.
+
+## 2026-12-23 — emsim: merge, run timing; emsplan.py split planner
+
+Branch `claude/emsim-merge`:
+- `emsim.py --merge` joins results of one model solved by several processes, each with
+  its own `--excite` nets and engine. It refuses mismatched inputs, settings or ports, and
+  a net that comes from more than one result.
+- Each run records its timing: cells, steps, timestep, solver seconds and MCells/s from
+  openEMS's own statistics file (`Run(..., dump_statistics=True)` writes
+  `openEMS_stats.txt`), plus engine, wall seconds, `EMSIM_DEVICE` and `EMSIM_ALONGSIDE`.
+  It no longer needs openEMS's console output.
+- `kicad/emsplan.py` builds per-device speed profiles from those records and plans
+  net-to-device splits. It does an exhaustive search up to 20,000 assignments, then a
+  greedy one, simulating each device's speed as others start and finish.
+
+### Verification (local, 2026-12-23)
+
+- `pytest kicad/ la/`: 47 passed, 2 skipped. `test_emsplan.py` has 10 tests:
+  - its laptop fixture reproduces the measured concurrent run, 670.7 s;
+  - the APU is told to use AVX2 alone;
+  - devices with their own memory are told to split;
+  - an unmeasured pairing is refused.
+- The merge was checked on the AllTheFish daughterboard result split in two and merged:
+  the reduction is identical to the original.
+- A small real solve (openEMS-Project `71dec6f`, AVX2 engine, in the container) wrote a
+  complete timing record.
+- Measured on an AMD Ryzen 7 7730U APU, AllTheFish daughterboard, 1.59 M cells:
+
+  | Plan | Wall time |
+  |---|---|
+  | AVX2 alone, two nets one after the other | 616 s |
+  | AVX2 and the integrated GPU at the same time | 674 s |
+
+  The GPU engine ran only with `HSA_OVERRIDE_GFX_VERSION=9.0.0` and its plugin built for
+  gfx900; built for gfx90c it aborts in HIP's xnack check.
+
+## 2026-12-23 — Board nets in openEMS (kicad/emsim.py), line delay in la/pinsim.py
+
+`kicad/emsim.py` reads a two-layer `.kicad_pcb` (tracks, pads, vias, filled zones, the board's
+stackup) into an openEMS FDTD model and solves chosen nets between two pads each: a 50 ohm
+lumped port at each pad to the nearest reference copper, routed so it crosses no other copper
+(another net's, or the net's own track), one run per net. The result is the raw S-parameters
+and a reduction per net: S11/S21 at 200 MHz, 500 MHz and 1 GHz, near- and far-end coupling to
+each other net, and the net as a uniform line (Z0 and one-way delay from S11/S21 over
+200 MHz–1.5 GHz). `--board-json` turns the line into `la/pinsim.py`'s per-pin `c_trace` and
+the new `delay_s`, which shifts every edge after the first by the line's delay. openEMS is
+optional and not vendored (GPLv3); CI runs `kicad/test_emsim.py`, which needs no openEMS.
+
+### First use: AllTheFish's SP2 daughterboard (derived values)
+
+Board `AllTheFish_SP2_Daughterboard.kicad_pcb` at HelaFaye/AllTheFish `93b80e8` (branch
+`claude/sp2-board-design`), five EXI nets edge finger (J1) to Samtec header (J2), reference
+`SP2_GND_CONTACT_2`/`_8` plus a console-ground bar and finger tabs (`--reference`, an
+assumption for the console's side), 0.15 mm cells, fmax 4 GHz.
+
+| Net | Z0 (ohm) | td (ps) | C (pF) | S21 at 200 MHz / 1 GHz (dB) | Worst coupling at 200 MHz (dB) |
+|---|---|---|---|---|---|
+| SP2_CLK | 83.3 | 259 | 3.11 | −0.37 / −1.68 | −25.6 (GC_IN) |
+| SP2_GC_OUT | 88.1 | 234 | 2.66 | −0.81 / −2.62 | −17.2 (CS) |
+| SP2_GC_IN | 100.2 | 236 | 2.35 | −0.68 / −4.05 | −17.6 (CS) |
+| SP2_CS | 102.4 | 163 | 1.59 | −0.73 / −4.45 | −17.2 (GC_OUT) |
+| SP2_INT | 89.0 | 276 | 3.10 | −0.53 / −2.06 | −19.1 (GC_OUT) |
+
+Each run converged (−25 dB energy in 80,745–86,128 steps, 12.6–14 min, 1.59 M cells); the
+whole solve took 71 min. Near-end coupling is the one reciprocal pair (S_ij = S_ji) and is
+a check on the ports: driven from either net it agrees within 0.13 dB for every pair
+stronger than −20 dB (CS↔GC_IN −17.61/−17.60 dB) and within 0.85 dB for all (CLK↔INT at
+−26 dB). Far-end coupling is not reciprocal between the two runs and differs by up to
+3.3 dB (CLK↔INT at −31/−35 dB). A first solve with
+ports that crossed other fingers, ran along their own track or ended on a floating ground
+gave S21 of −4 to −15 dB on three nets; those ports are what the blocking rules and the
+`--reference` option fix (tests in `test_emsim.py`).
+
+### Verification (local, 2026-12-23)
+
+- `pytest kicad/ la/`: 36 passed, 2 skipped; `test_emsim.py` 8 passed, including an ideal
+  line's Z0 and delay recovered by `line_params`.
+- openEMS-Project `71dec6f` (openEMS v0.37.0-102-g37022fc, CSXCAD `ff72b26`), built with
+  `update_openEMS.sh --python --disable-GUI`; not in CI.
+- Not shown: anything on hardware. These are effective values (pads and port inductance
+  included) for one geometry, stackup and port choice.
+
+## 2026-12-22 — GP-SPI slave DATA_BITLEN for short transfers (patch 0046)
+
+Patch 0044 set `SLAVE1.DATA_BITLEN` to the bits received less one for every slave transfer.
+ESP-IDF v6.1.1 `spi_slave_hal_store_result()` (`components/esp_hal_gpspi/spi_slave_hal_iram.c`)
+adds the bit back only when the register reads the armed length less one; its comment says a
+shorter transfer reports the length sent. So the driver gave `trans_len` 15 for a 16-bit partial
+transfer instead of the 16 its documentation describes. Found by `HelaFaye/AllTheFish`'s
+SPI-slave runtime test (`firmware/sp2-exi/driver_runtime_main.c`), which currently accepts 15 as
+a known model limitation. Patch 0046 takes the armed length from the TX DMA chain: reaching it
+gives the length less one (also when the master clocks more, so `trans_len` reads the length);
+a shorter transfer gives the bits received. Without a TX DMA chain (W0–W15) a transfer still
+counts as complete. This follows the driver's contract and comment; ESP32-S3 silicon behaviour
+for short transfers is not measured.
+
+### Verification (local, 2026-12-22)
+
+- `build.sh` series (0001–0046) applies; `esp32s3-exi-host-test` passes 4/4, including the new
+  `dma-bitlen` case (complete and over-length transfers against a 16-byte chain read 127) and the
+  updated `dma` case (8 of 16 armed bytes reads 64).
+- Every qtest in `.github/workflows/espressif-qemu.yml` passes (24 suites, 102 tests).
+- `firmware/exi-slave` built with ESP-IDF v6.1.1 (`espressif/idf:v6.1.1@sha256:2b4f966c…`):
+  `check.py --icount 2 --reads 24` passes at 27 MHz and 1 MHz (`all reads ok`, full length 24 of 24).
+- AllTheFish SPI-slave runtime test on the patched QEMU: PASS on two boots in three runs, partial
+  `trans_len` 16 on every boot.
+- Separately observed there (no model change): ESP-IDF's USB-Serial-JTAG connection monitor runs in
+  the tick hook, and `SysTickIsrHandler` replays missed ticks back-to-back; when the tick is serviced
+  four or more ticks late in emulation (seen around `spi_slave_free`/`spi_slave_initialize`), the
+  monitor sees one SOF and then none, and the console drops writes until the next SOF. The SOF timer
+  itself runs on the virtual clock like the systimer; guests that must not lose console lines should
+  wait for `usb_serial_jtag_is_connected()`.
+
+## 2026-12-22 — ESP32-S3 watchdog stages take effect (patch 0045)
+
+The shared Espressif timer-group model (`hw/timer/esp_timg.c`) applied the MWDT's stage
+actions, prescaler and hold values only on a `WDTCONFIG0` write with `CONF_UPDATE_EN`
+(bit 22). ESP32-S3 has no such bit (no `wdt_conf_update_en` in ESP-IDF's S3
+`timer_group_struct.h`; the S3 `mwdt_ll.h` never writes it), so on the `esp32s3` machine
+every stage stayed OFF: the Task Watchdog and the interrupt watchdog never fired. It was found
+in `HelaFaye/esp32-fan-array-driver`, whose control-task watchdog could not be shown to fire
+in QEMU (that repo's `docs/VALIDATION.md`). Patch 0045 adds a class flag set for S3 only, so
+`WDTCONFIG0`–`WDTCONFIG5` take effect when written; write-protection still applies.
+
+### Verification (local, 2026-12-22)
+
+- `build.sh` series (0001–0045) applies; `esp32s3-mwdt-test` passes 4/4, and fails its first
+  case with the S3 flag cleared.
+- Every qtest in `.github/workflows/espressif-qemu.yml` passes (24 suites, 101 tests).
+- `esp32-fan-array-driver` on the patched QEMU, built with ESP-IDF v5.5.6: the output-disabled
+  boot smoke and the controller fixture both stay clean past the 5 s Task Watchdog timeout; an
+  image that hangs its Core 1 task reports `Task watchdog got triggered … fan_rt_ctrl (CPU 1)`
+  1 s after the hang (its watchdog timeout) and panics.
+- Not run locally: this repo's `firmware.yml` guests (meshcore-bare, gpio-validate, exi-slave,
+  gbagate, T-Deck, T-Display-S3, …). With watchdogs now able to fire, a guest that starves its
+  idle tasks in emulation could newly reset; that workflow runs on this branch's push.
+
 ## 2026-12-19 — PR #7 exact-master-base CI passed
 
 PR [#6](https://github.com/HelaFaye/qemu_esp32/pull/6) is merged at
@@ -407,3 +606,47 @@ Not yet modeled or verified:
 4. Keep hardware timing and electrical claims separate; QEMU behavior is not a substitute for bench validation.
 
 No physical I2SPI fan-hub selector or ESP32-S3 SPI-slave transport has been validated by this milestone.
+
+## 2026-12-22 — ESP-IDF spi_slave contract tests (firmware/spi-slave-contract)
+
+**Branch:** `test/esp32s3-spi-slave-contract` (from `master` at `dbb1aaf`)
+
+Added `firmware/spi-slave-contract`, an ESP-IDF v5.5.6 app, and its `check.py`, which plays
+the master through `esp32s3.exi-host` (0044). Each row of the driver's contract (from v5.5.6's
+`spi_slave.rst`, `spi_slave.c`, `spi_common.c`, `spi_slave_hal_iram.c`) is a stage; the
+README's table lists what each asserts. CI: two steps in `firmware.yml`'s `exi-slave` job.
+
+### Results (local, QEMU built from master's patch series)
+
+All checks pass, three runs in a row. Two firmware mutations each fail it: READY never
+asserted (the ready stage, and ownership's transfers then run ahead of the slave), and results
+retrieved at once (the dropped-result check).
+
+Found on the way:
+
+- **Recorded, not asserted:** the docs say an overlong transfer's `trans_len` is `length`; on
+  the S3 the HAL never gives the peripheral the length (`spi_ll_slave_set_rx/tx_bitlen` are
+  empty), and the HAL's comment says a short transfer counts its bits. The model stores bits
+  received less one: short 4 bytes reads 31, overlong 12 bytes 95. Which is right is a board
+  measurement; changing the model waits for it.
+- **Recorded, not asserted:** v5.5 accepts a 6-byte rx length (not a multiple of 4) but rounds
+  the RX DMA descriptor up to 8 (`spi_common.c`); on the model the DMA writes 2 bytes past the
+  buffer. spi_slave.c says the peripheral stops it on these chips; unmeasured.
+- The driver keeps `queue_size` waiting descriptors plus the armed one, and its ISR drops a
+  result that finds the `queue_size`-deep result queue full (an unchecked
+  `xQueueSendFromISR`): asserted, as the reason retrieval is mandatory.
+- The interrupt watchdog (working since 0045) ends a test that holds interrupts off for 1.5 s;
+  this app turns it off.
+- **Open:** on the emulator, the USB Serial/JTAG console lost two lines written back to back
+  (the driver's error line and the next stage's `ready`); this app's console is UART0. Not yet
+  investigated in the USB Serial/JTAG model (0007, 0025).
+- **Open:** GPIO14, open drain with the pull-up and its output 1, reads low until it is first
+  driven low and released (`ready_level=0` in the start line). Not yet investigated in the
+  GPIO model.
+
+### Verification boundary
+
+Emulated: the driver's software contract against 0044's slave model. Not shown: a real
+ESP32-S3's `trans_len` and DMA stop behavior, turnaround on silicon, or any board's
+electrical reliability at 27 or 32 MHz (Espressif specifies up to 60 MHz under its stated
+conditions; that is not a board measurement).

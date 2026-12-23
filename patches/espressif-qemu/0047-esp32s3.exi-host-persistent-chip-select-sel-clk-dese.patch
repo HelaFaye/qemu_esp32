@@ -1,0 +1,521 @@
+From e88b2114f1a88517ab40544ce33eeb60151c4f78 Mon Sep 17 00:00:00 2001
+From: qemu_esp32 <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 18:16:43 +0000
+Subject: [PATCH] esp32s3.exi-host: persistent chip select (sel, clk, desel)
+
+A GameCube host runs several EXI operations under one chip select and
+decides what to clock next from what came back, so one SPI transaction
+can arrive in pieces. The exi-host's "xfer" framed exactly one
+transaction per command.
+
+esp32s3.gpspi splits the slave transfer into select, clock and
+deselect. Select takes the armed TX data once (the GDMA model reads a
+chain from its head on every call); clock serves bytes from that copy
+and collects the received bytes; deselect delivers them to the RX DMA
+or W0-W15, sets SLAVE1.DATA_BITLEN from the bits clocked and raises
+TRANS_DONE. slave_transfer is now select, one clock and deselect, so
+"xfer" behaves as before.
+
+esp32s3.exi-host gains "sel", "clk HZ HEX" (with CS kept low) and
+"desel" (answering the bits clocked after TRANS_DONE). "xfer" is
+refused between sel and desel.
+
+qtests: a 16-byte transaction clocked as 4 + 4 + 8 bytes (TRANS_DONE
+only at desel, the slave's bytes in order, every received byte
+delivered, DATA_BITLEN 127); a short session (64 bits); an unarmed
+select (0xFF, no TRANS_DONE) and misuse refused.
+---
+ hw/ssi/esp32s3_exi_host.c           | 101 ++++++++++++++++++++----
+ hw/ssi/esp32s3_gpspi.c              | 118 ++++++++++++++++++----------
+ include/hw/ssi/esp32s3_gpspi.h      |  19 +++++
+ tests/qtest/esp32s3-exi-host-test.c | 104 ++++++++++++++++++++++++
+ 4 files changed, 285 insertions(+), 57 deletions(-)
+
+diff --git a/hw/ssi/esp32s3_exi_host.c b/hw/ssi/esp32s3_exi_host.c
+index 0ad2bea..15f1f6d 100644
+--- a/hw/ssi/esp32s3_exi_host.c
++++ b/hw/ssi/esp32s3_exi_host.c
+@@ -10,6 +10,12 @@
+  *   xfer HZ HEX       one CS-framed full-duplex transfer of HEX's bytes at HZ;
+  *                     answers "ok A HEX t=T" when CS goes high again, in virtual time:
+  *                     A is 1 if the slave was armed, HEX what it sent back
++ *   sel               CS low, for a transaction clocked in pieces (a GameCube host's several
++ *                     EXI operations under one chip select); answers "ok A t=T"
++ *   clk HZ HEX        clocks HEX's bytes at HZ with CS kept low; answers "ok HEX t=T" once
++ *                     the last bit is in
++ *   desel             CS high: the slave sees one transaction of everything clocked since sel;
++ *                     answers "ok BITS t=T" after its TRANS_DONE
+  *   wait NS           answers "ok t=T" after NS ns of virtual time
+  *   int               answers "int L", the INT pin's level now
+  *   waitint L NS      answers "int L t=T" once the pin is at L, or "timeout t=T" after NS ns
+@@ -47,7 +53,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ESP32S3ExiHostState, ESP32S3_EXI_HOST)
+ #define LINE_MAX_LEN    16384           /* "xfer HZ" and up to ~8 KB of hex */
+ #define XFER_MAX        8192
+ 
+-typedef enum { IDLE, XFER, WAIT, WAITINT } Busy;
++typedef enum { IDLE, XFER, WAIT, WAITINT, CLK, DESEL } Busy;
+ 
+ struct ESP32S3ExiHostState {
+     DeviceState parent_obj;
+@@ -69,6 +75,8 @@ struct ESP32S3ExiHostState {
+     bool armed;
+     uint8_t *miso;
+     uint32_t n;
++    bool selected;                      /* between sel and desel */
++    uint32_t desel_bits;
+ };
+ 
+ static void say(ESP32S3ExiHostState *s, const char *text)
+@@ -103,6 +111,22 @@ static void timer_cb(void *opaque)
+         g_string_free(out, true);
+         break;
+     }
++    case CLK: {
++        GString *out = g_string_new("ok ");
++        for (uint32_t i = 0; i < s->n; i++) {
++            g_string_append_printf(out, "%02x", s->miso[i]);
++        }
++        g_free(s->miso);
++        s->miso = NULL;
++        done(s, out->str);
++        g_string_free(out, true);
++        break;
++    }
++    case DESEL: {
++        g_autofree char *t = g_strdup_printf("ok %u", s->desel_bits);
++        done(s, t);
++        break;
++    }
+     case WAIT:
+         done(s, "ok");
+         break;
+@@ -129,6 +153,27 @@ static int hexval(char c)
+     return g_ascii_isxdigit(c) ? g_ascii_xdigit_value(c) : -1;
+ }
+ 
++/* HEX's bytes into *out (s->n of them); false if HEX isn't 1 to XFER_MAX hex byte pairs */
++static bool parse_hex(ESP32S3ExiHostState *s, const char *hex, uint8_t **out)
++{
++    size_t len = strlen(hex);
++    if (len % 2 || len / 2 > XFER_MAX || len == 0) {
++        return false;
++    }
++    s->n = len / 2;
++    *out = g_malloc(s->n);
++    for (uint32_t i = 0; i < s->n; i++) {
++        int hi = hexval(hex[2 * i]), lo = hexval(hex[2 * i + 1]);
++        if (hi < 0 || lo < 0) {
++            g_free(*out);
++            *out = NULL;
++            return false;
++        }
++        (*out)[i] = hi << 4 | lo;
++    }
++    return true;
++}
++
+ static void command(ESP32S3ExiHostState *s, char *line)
+ {
+     g_auto(GStrv) w = g_strsplit_set(g_strstrip(line), " \t", -1);
+@@ -139,20 +184,14 @@ static void command(ESP32S3ExiHostState *s, char *line)
+         return;
+     }
+     if (!strcmp(w[0], "xfer") && w[1] && w[2] && !qemu_strtou64(w[1], NULL, 10, &a) && a) {
+-        size_t len = strlen(w[2]);
+-        if (len % 2 || len / 2 > XFER_MAX || len == 0) {
+-            say(s, "err hex bytes\n");
++        g_autofree uint8_t *mosi = NULL;
++        if (s->selected) {
++            say(s, "err selected: desel first\n");
+             return;
+         }
+-        s->n = len / 2;
+-        g_autofree uint8_t *mosi = g_malloc(s->n);
+-        for (uint32_t i = 0; i < s->n; i++) {
+-            int hi = hexval(w[2][2 * i]), lo = hexval(w[2][2 * i + 1]);
+-            if (hi < 0 || lo < 0) {
+-                say(s, "err hex bytes\n");
+-                return;
+-            }
+-            mosi[i] = hi << 4 | lo;
++        if (!parse_hex(s, w[2], &mosi)) {
++            say(s, "err hex bytes\n");
++            return;
+         }
+         s->miso = g_malloc(s->n);
+         s->armed = esp32s3_gpspi_slave_transfer(s->gpspi, mosi, s->miso, s->n, a);
+@@ -160,6 +199,40 @@ static void command(ESP32S3ExiHostState *s, char *line)
+         /* CS high again after the last bit; the slave's TRANS_DONE is due then too */
+         uint64_t ns = muldiv64((uint64_t)s->n * 8, NANOSECONDS_PER_SECOND, a);
+         timer_mod(s->timer, now + MAX(ns, 1) + 1);
++    } else if (!strcmp(w[0], "sel") && !w[1]) {
++        if (s->selected) {
++            say(s, "err already selected\n");
++            return;
++        }
++        s->selected = true;
++        g_autofree char *t = g_strdup_printf("ok %d t=%" PRId64 "\n",
++                                             esp32s3_gpspi_slave_select(s->gpspi) ? 1 : 0, now);
++        say(s, t);
++    } else if (!strcmp(w[0], "clk") && w[1] && w[2] && !qemu_strtou64(w[1], NULL, 10, &a) && a) {
++        g_autofree uint8_t *mosi = NULL;
++        if (!s->selected) {
++            say(s, "err not selected: sel first\n");
++            return;
++        }
++        if (!parse_hex(s, w[2], &mosi)) {
++            say(s, "err hex bytes\n");
++            return;
++        }
++        s->miso = g_malloc(s->n);
++        esp32s3_gpspi_slave_clock(s->gpspi, mosi, s->miso, s->n);
++        s->busy = CLK;
++        uint64_t ns = muldiv64((uint64_t)s->n * 8, NANOSECONDS_PER_SECOND, a);
++        timer_mod(s->timer, now + MAX(ns, 1));
++    } else if (!strcmp(w[0], "desel") && !w[1]) {
++        if (!s->selected) {
++            say(s, "err not selected\n");
++            return;
++        }
++        s->selected = false;
++        /* TRANS_DONE 1 ns after CS high; answer once it has happened */
++        s->desel_bits = esp32s3_gpspi_slave_deselect(s->gpspi, 1);
++        s->busy = DESEL;
++        timer_mod(s->timer, now + 2);
+     } else if (!strcmp(w[0], "wait") && w[1] && !qemu_strtou64(w[1], NULL, 10, &a)) {
+         s->busy = WAIT;
+         timer_mod(s->timer, now + MAX(a, 1));
+@@ -181,7 +254,7 @@ static void command(ESP32S3ExiHostState *s, char *line)
+         g_autofree char *t = g_strdup_printf("time %" PRId64 "\n", now);
+         say(s, t);
+     } else {
+-        say(s, "err usage: xfer HZ HEX | wait NS | int | waitint L NS | time\n");
++        say(s, "err usage: xfer HZ HEX | sel | clk HZ HEX | desel | wait NS | int | waitint L NS | time\n");
+     }
+ }
+ 
+diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
+index 5bc7197..a2877a1 100644
+--- a/hw/ssi/esp32s3_gpspi.c
++++ b/hw/ssi/esp32s3_gpspi.c
+@@ -458,66 +458,94 @@ static uint64_t esp32s3_gpspi_read(void *opaque, hwaddr addr, unsigned int size)
+ 
+ /* ---- Slave mode -------------------------------------------------------------------- */
+ 
+-bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
+-                                  uint32_t n, uint64_t hz)
++bool esp32s3_gpspi_slave_select(ESP32S3GPSPIState *s)
+ {
+-    memset(miso, 0xFF, n);
+-    if (!(s->slave & SLAVE_MODE) || !(s->cmd & CMD_USR) || n == 0) {
++    s->sess_open = true;
++    s->sess_pos = 0;
++    s->sess_tx_len = 0;
++    s->sess_armed = (s->slave & SLAVE_MODE) && (s->cmd & CMD_USR);
++    if (!s->sess_armed) {
+         return false;                   /* not armed: ignored (an assumption, see above) */
+     }
+-    const bool tx_dma = s->dma_conf & DMA_CONF_TX_ENA;
+-    const bool rx_dma = s->dma_conf & DMA_CONF_RX_ENA;
+     const GdmaPeripheral periph = s->port == 2 ? GDMA_SPI2 : GDMA_SPI3;
+     uint32_t chan;
+     s->slave_armed_bits = 0;
+ 
+     /* Both directions, whatever USER.USR_MOSI/USR_MISO say: those are master phases. ESP-IDF
+-     * v5.5's slave HAL leaves them clear and v6.1's sets them; both expect full duplex */
+-    {
+-        if (tx_dma) {
+-            if (s->gdma && esp_gdma_get_channel_periph(s->gdma, periph, ESP_GDMA_OUT_IDX, &chan)) {
+-                uint32_t armed = esp_gdma_out_chain_length(s->gdma, chan);
+-                s->slave_armed_bits = MIN((uint64_t)armed * 8, SLAVE1_DATA_BITLEN + 1);
+-                uint32_t have = MIN(armed, n);
+-                if (have && !esp_gdma_read_channel(s->gdma, chan, miso, have)) {
+-                    qemu_log_mask(LOG_GUEST_ERROR, "esp32s3.spi%u: no slave TX DMA data\n", s->port);
+-                }
+-            }
+-        } else {
+-            buf_bytes(s, miso, false, MIN(n, sizeof(s->data)));
+-            if (n > sizeof(s->data)) {
+-                memset(miso + sizeof(s->data), 0xFF, n - sizeof(s->data));
++     * v5.5's slave HAL leaves them clear and v6.1's sets them; both expect full duplex. The
++     * GDMA model reads a chain from its head on every call, so the TX data is taken once here. */
++    if (s->dma_conf & DMA_CONF_TX_ENA) {
++        if (s->gdma && esp_gdma_get_channel_periph(s->gdma, periph, ESP_GDMA_OUT_IDX, &chan)) {
++            uint32_t armed = esp_gdma_out_chain_length(s->gdma, chan);
++            s->slave_armed_bits = MIN((uint64_t)armed * 8, SLAVE1_DATA_BITLEN + 1);
++            s->sess_tx_len = MIN(armed, ESP32S3_GPSPI_SESSION_MAX);
++            if (s->sess_tx_len && !esp_gdma_read_channel(s->gdma, chan, s->sess_tx, s->sess_tx_len)) {
++                qemu_log_mask(LOG_GUEST_ERROR, "esp32s3.spi%u: no slave TX DMA data\n", s->port);
+             }
+         }
+-        if (CTRL_WR_BIT_ORDER(s->ctrl)) {
+-            for (uint32_t i = 0; i < n; i++) {
+-                miso[i] = bitrev8(miso[i]);
+-            }
++    } else {
++        s->sess_tx_len = sizeof(s->data);
++        buf_bytes(s, s->sess_tx, false, sizeof(s->data));
++    }
++    if (CTRL_WR_BIT_ORDER(s->ctrl)) {
++        for (uint32_t i = 0; i < s->sess_tx_len; i++) {
++            s->sess_tx[i] = bitrev8(s->sess_tx[i]);
+         }
+     }
+-    {
+-        g_autofree uint8_t *rx = g_memdup2(mosi, n);
+-        if (CTRL_RD_BIT_ORDER(s->ctrl)) {
+-            for (uint32_t i = 0; i < n; i++) {
+-                rx[i] = bitrev8(rx[i]);
+-            }
++    return true;
++}
++
++void esp32s3_gpspi_slave_clock(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
++                               uint32_t n)
++{
++    for (uint32_t i = 0; i < n; i++) {
++        uint32_t k = s->sess_pos + i;
++        miso[i] = (s->sess_open && s->sess_armed && k < s->sess_tx_len) ? s->sess_tx[k] : 0xFF;
++        if (s->sess_open && s->sess_armed && k < ESP32S3_GPSPI_SESSION_MAX) {
++            s->sess_rx[k] = CTRL_RD_BIT_ORDER(s->ctrl) ? bitrev8(mosi[i]) : mosi[i];
+         }
+-        if (rx_dma) {
+-            if (!s->gdma || !esp_gdma_get_channel_periph(s->gdma, periph, ESP_GDMA_IN_IDX, &chan) ||
+-                !esp_gdma_write_channel(s->gdma, chan, rx, n)) {
+-                qemu_log_mask(LOG_GUEST_ERROR, "esp32s3.spi%u: no slave RX DMA buffer\n", s->port);
+-            }
+-        } else {
+-            store_buf(s, rx, false, MIN(n, sizeof(s->data)));
++    }
++    if (s->sess_open) {
++        s->sess_pos += n;
++    }
++}
++
++uint32_t esp32s3_gpspi_slave_deselect(ESP32S3GPSPIState *s, int64_t delay_ns)
++{
++    const bool armed = s->sess_open && s->sess_armed;
++    const uint32_t n = MIN(s->sess_pos, ESP32S3_GPSPI_SESSION_MAX);
++    s->sess_open = false;
++    if (!armed || n == 0) {
++        return 0;                       /* nothing clocked into an armed slave: no TRANS_DONE */
++    }
++    const GdmaPeripheral periph = s->port == 2 ? GDMA_SPI2 : GDMA_SPI3;
++    uint32_t chan;
++    if (s->dma_conf & DMA_CONF_RX_ENA) {
++        if (!s->gdma || !esp_gdma_get_channel_periph(s->gdma, periph, ESP_GDMA_IN_IDX, &chan) ||
++            !esp_gdma_write_channel(s->gdma, chan, s->sess_rx, n)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "esp32s3.spi%u: no slave RX DMA buffer\n", s->port);
+         }
++    } else {
++        store_buf(s, s->sess_rx, false, MIN(n, sizeof(s->data)));
+     }
++    /* CS high: TRANS_DONE, with the bits clocked */
++    s->slave_bits = MIN((uint64_t)n * 8, SLAVE1_DATA_BITLEN + 1);
++    timer_mod(s->done_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(delay_ns, 1));
++    return s->slave_bits;
++}
+ 
++bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
++                                  uint32_t n, uint64_t hz)
++{
++    if (n == 0) {
++        memset(miso, 0xFF, n);
++        return false;
++    }
++    bool armed = esp32s3_gpspi_slave_select(s);
++    esp32s3_gpspi_slave_clock(s, mosi, miso, n);
+     /* CS goes high once the last bit is in: then TRANS_DONE */
+-    s->slave_bits = MIN((uint64_t)n * 8, SLAVE1_DATA_BITLEN + 1);
+-    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    uint64_t ns = muldiv64((uint64_t)n * 8, NANOSECONDS_PER_SECOND, MAX(hz, 1));
+-    timer_mod(s->done_timer, now + MAX(ns, 1));
+-    return true;
++    esp32s3_gpspi_slave_deselect(s, muldiv64((uint64_t)n * 8, NANOSECONDS_PER_SECOND, MAX(hz, 1)));
++    return armed;
+ }
+ 
+ static void esp32s3_gpspi_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
+@@ -597,6 +625,8 @@ static void esp32s3_gpspi_reset_hold(Object *obj, ResetType type)
+     s->release_cs = false;
+     s->slave_bits = 0;
+     s->slave_armed_bits = 0;
++    s->sess_open = s->sess_armed = false;
++    s->sess_pos = s->sess_tx_len = 0;
+     s->cmd = s->addr = s->ctrl = 0;
+     s->clock = 0x80003043;              /* Reset values from the TRM */
+     s->user = 0x800000C0;
+@@ -641,6 +671,8 @@ static void esp32s3_gpspi_init(Object *obj)
+     qdev_init_gpio_out_named(DEVICE(s), &s->mosi_out, ESP32S3_GPSPI_MOSI_OUT, 1);
+     s->done_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, transaction_done, s);
+     s->wire_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, wire_step, s);
++    s->sess_tx = g_malloc0(ESP32S3_GPSPI_SESSION_MAX);
++    s->sess_rx = g_malloc0(ESP32S3_GPSPI_SESSION_MAX);
+ }
+ 
+ static Property esp32s3_gpspi_properties[] = {
+diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
+index 726e213..444b110 100644
+--- a/include/hw/ssi/esp32s3_gpspi.h
++++ b/include/hw/ssi/esp32s3_gpspi.h
+@@ -27,6 +27,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ESP32S3GPSPIState, ESP32S3_GPSPI)
+ #define ESP32S3_GPSPI_CS_OUT    "cs"    /* The CSn signals, to the GPIO matrix */
+ #define ESP32S3_GPSPI_REGS      0x100
+ #define ESP32S3_GPSPI_BUF_WORDS 16
++#define ESP32S3_GPSPI_SESSION_MAX 32768  /* SLAVE1.DATA_BITLEN's 18 bits, in bytes */
+ 
+ struct ESP32S3GPSPIState {
+     SysBusDevice parent_obj;
+@@ -58,6 +59,10 @@ struct ESP32S3GPSPIState {
+     bool release_cs;                    /* at the end of the transaction under way */
+     uint32_t slave_bits;                /* slave mode: bits in the transfer under way */
+     uint32_t slave_armed_bits;          /* slave mode: TX DMA chain length in bits, 0 if none */
++    /* Slave mode, a chip-select session the master clocks in pieces (slave_select) */
++    bool sess_open, sess_armed;
++    uint8_t *sess_tx, *sess_rx;         /* ESP32S3_GPSPI_SESSION_MAX bytes each */
++    uint32_t sess_tx_len, sess_pos;
+ };
+ 
+ /*
+@@ -68,3 +73,17 @@ struct ESP32S3GPSPIState {
+  */
+ bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
+                                   uint32_t n, uint64_t hz);
++
++/*
++ * Slave mode, one CS-framed transaction clocked in pieces, as a master that decides what to
++ * clock next from what came back does (a GameCube EXI host across several operations).
++ * slave_select (CS low) takes the armed TX data once and returns whether the controller is
++ * an armed slave; slave_clock moves n bytes each way (0xFF out if not armed or past the TX
++ * data); slave_deselect (CS high) delivers the received bytes to the RX DMA or W0-W15 and
++ * raises TRANS_DONE delay_ns later, with SLAVE1.DATA_BITLEN from the bits clocked; it returns
++ * those bits. slave_transfer is select, one clock and deselect after n * 8 / hz.
++ */
++bool esp32s3_gpspi_slave_select(ESP32S3GPSPIState *s);
++void esp32s3_gpspi_slave_clock(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
++                               uint32_t n);
++uint32_t esp32s3_gpspi_slave_deselect(ESP32S3GPSPIState *s, int64_t delay_ns);
+diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-test.c
+index 03b77c0..b9143d3 100644
+--- a/tests/qtest/esp32s3-exi-host-test.c
++++ b/tests/qtest/esp32s3-exi-host-test.c
+@@ -218,6 +218,107 @@ static void test_dma_bitlen(void)
+     stop(&h);
+ }
+ 
++/* GDMA channel 0 to SPI2 as in test_dma: 16 TX bytes C0..CF, a 32-byte RX buffer */
++static void dma_arm_pattern(QTestState *qts)
++{
++    const uint32_t tx_desc = 0x3FCA0000, rx_desc = 0x3FCA0010;
++    const uint32_t tx_buf = 0x3FCA0100, rx_buf = 0x3FCA0200;
++    uint8_t tx[16];
++    for (int i = 0; i < 16; i++) {
++        tx[i] = 0xC0 + i;
++    }
++    qtest_memwrite(qts, tx_buf, tx, sizeof(tx));
++    qtest_memset(qts, rx_buf, 0xAA, 32);
++    qtest_writel(qts, tx_desc, BIT(31) | BIT(30) | (16 << 12) | 16);
++    qtest_writel(qts, tx_desc + 4, tx_buf);
++    qtest_writel(qts, tx_desc + 8, 0);
++    qtest_writel(qts, rx_desc, BIT(31) | (0 << 12) | 32);
++    qtest_writel(qts, rx_desc + 4, rx_buf);
++    qtest_writel(qts, rx_desc + 8, 0);
++    qtest_writel(qts, GDMA_OUT(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_IN(0, PERI_SEL), 0);
++    qtest_writel(qts, GDMA_OUT(0, LINK), (tx_desc & 0xFFFFF) | OUT_LINK_START);
++    qtest_writel(qts, GDMA_IN(0, LINK), (rx_desc & 0xFFFFF) | IN_LINK_START);
++    qtest_writel(qts, SPI_DMA_CONF, BIT(27) | BIT(28));
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    qtest_writel(qts, SPI_CMD, CMD_USR);
++}
++
++/* One transaction clocked in pieces under one chip select: TRANS_DONE only at desel, the
++ * slave's bytes in order across the pieces, every received byte delivered */
++static void test_session(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    const uint32_t rx_buf = 0x3FCA0200;
++    uint8_t rx[16];
++    slave_setup(qts);
++    dma_arm_pattern(qts);
++    g_autofree char *s0 = ask(&h, "sel");
++    g_assert(g_str_has_prefix(s0, "ok 1 t="));
++    g_autofree char *c1 = ask(&h, "clk 27000000 10000000");
++    g_assert(g_str_has_prefix(c1, "ok c0c1c2c3 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, CMD_USR);
++    g_autofree char *c2 = ask(&h, "clk 27000000 00400000");
++    g_assert(g_str_has_prefix(c2, "ok c4c5c6c7 t="));
++    g_autofree char *c3 = ask(&h, "clk 27000000 a0a1a2a3a4a5a6a7");
++    g_assert(g_str_has_prefix(c3, "ok c8c9cacbcccdcecf t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, 0);
++    g_autofree char *d = ask(&h, "desel");
++    g_assert(g_str_has_prefix(d, "ok 128 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 127);
++    qtest_memread(qts, rx_buf, rx, 16);
++    const uint8_t want[16] = { 0x10, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00,
++                               0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7 };
++    g_assert_cmpmem(rx, 16, want, 16);
++    stop(&h);
++}
++
++/* A session that stops after 8 of 16 armed bytes is a short transfer, as with xfer */
++static void test_session_short(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    slave_setup(qts);
++    dma_arm_pattern(qts);
++    g_autofree char *s0 = ask(&h, "sel");
++    g_assert(g_str_has_prefix(s0, "ok 1 t="));
++    g_autofree char *c = ask(&h, "clk 27000000 1000000000400000");
++    g_assert(g_str_has_prefix(c, "ok c0c1c2c3c4c5c6c7 t="));
++    g_autofree char *d = ask(&h, "desel");
++    g_assert(g_str_has_prefix(d, "ok 64 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 64);
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    stop(&h);
++}
++
++/* An unarmed slave: 0xFF back, nothing delivered, no TRANS_DONE; misuse is refused */
++static void test_session_unarmed_and_errors(void)
++{
++    Host h = start();
++    QTestState *qts = h.qts;
++    slave_setup(qts);
++    qtest_writel(qts, SPI_INT_CLR, TRANS_DONE);
++    g_autofree char *e1 = ask(&h, "clk 27000000 00");
++    g_assert(g_str_has_prefix(e1, "err not selected"));
++    g_autofree char *e2 = ask(&h, "desel");
++    g_assert(g_str_has_prefix(e2, "err not selected"));
++    g_autofree char *s0 = ask(&h, "sel");
++    g_assert(g_str_has_prefix(s0, "ok 0 t="));
++    g_autofree char *e3 = ask(&h, "sel");
++    g_assert(g_str_has_prefix(e3, "err already selected"));
++    g_autofree char *e4 = ask(&h, "xfer 27000000 00");
++    g_assert(g_str_has_prefix(e4, "err selected"));
++    g_autofree char *c = ask(&h, "clk 27000000 b0b1");
++    g_assert(g_str_has_prefix(c, "ok ffff t="));
++    g_autofree char *d = ask(&h, "desel");
++    g_assert(g_str_has_prefix(d, "ok 0 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, 0);
++    stop(&h);
++}
++
+ /* Virtual time passes for "wait"; INT follows the pin */
+ static void test_wait_and_int(void)
+ {
+@@ -252,5 +353,8 @@ int main(int argc, char **argv)
+     qtest_add_func("/esp32s3/exi-host/dma", test_dma);
+     qtest_add_func("/esp32s3/exi-host/dma-bitlen", test_dma_bitlen);
+     qtest_add_func("/esp32s3/exi-host/wait-and-int", test_wait_and_int);
++    qtest_add_func("/esp32s3/exi-host/session", test_session);
++    qtest_add_func("/esp32s3/exi-host/session-short", test_session_short);
++    qtest_add_func("/esp32s3/exi-host/session-unarmed-and-errors", test_session_unarmed_and_errors);
+     return g_test_run();
+ }
+-- 
+2.43.0
+
