@@ -48,6 +48,30 @@ status bytes 4–7 reserved.
 Protocol v1, in `exi-slave-1` and qemu_esp32 up to `8393f72`, armed the payload as a
 separate transaction after the header and signalled readiness only on INT.
 
+## Reports on UART0
+
+Every `exi-slave:` line, the ready line and each read, write, decline or ignored header, goes
+to **UART0** (TX GPIO43, 115200 8N1) through ESP-IDF's UART driver. That driver blocks rather
+than dropping output. The console, on USB-Serial-JTAG, keeps ESP-IDF's own boot and log
+output.
+
+ESP-IDF's USB-Serial-JTAG console drops all output while its SOF-based connection monitor
+judges the host gone. It does that on hardware too, and in QEMU it lost a report line in 2 of
+21 runs under the AllTheFish P4 harness (Dolphin driving this firmware). A test that counts
+reports can't rely on that console. Whatever made the monitor judge the host gone in those
+runs was not reproduced in 120 further runs.
+
+Since the change (local, ESP-IDF v6.1.1):
+- `check.py` passes at 27 MHz and 1 MHz, with all 17 reports on UART0 and none on USB;
+- P4 passed 40 of 40 runs.
+
+A side effect: the read turnaround at 27 MHz, under `--icount 2`, fell from about 4000 µs to
+about 420 µs of virtual time. The USB console's `printf` had been delaying the loop between
+transactions. Earlier turnaround figures include that delay.
+
+`boards.boot` logs UART0 and the USB serial to the node's log, which `check.py` reads, so it is
+unchanged.
+
 ## Running it
 
 ```sh
