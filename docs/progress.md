@@ -1,3 +1,21 @@
+## 2026-12-24 — ASan/UBSan run of the QEMU model tests; patch 0051
+
+The model code changed in 0047 (EXI host and GP-SPI persistent chip select) and 0050 (the
+EXI host's line buffer), so `docs/testing.md` asks for a sanitizer run. A second build was
+configured with `--enable-asan --enable-ubsan`. All 24 suites ran with
+`ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1`, and each log
+was searched for sanitizer reports.
+
+- **No AddressSanitizer or UndefinedBehaviorSanitizer report in any suite.** 23 suites passed
+  first time.
+- **`esp32s3-exi-host-test` failed twice on test synchronisation**, which relied on host time
+  in a slower build:
+  - `soft-reset-pending-transfer`'s 50 µs sleep lost a race to the reset;
+  - `read_reply`'s try limit of about 1 s ran out on `max-transfer`'s 16 KiB line.
+- **0051 fixes both.** The first test now waits for the received byte in W0; the second uses a
+  30 s host-time bound for hangs. Under the sanitizers the suite then passed 5 runs of 5, and
+  the normal build passes too.
+
 ## 2026-12-24 — exi-slave reports on UART0
 
 The fixture's `exi-slave:` reports now go to UART0 through the UART driver, which blocks
