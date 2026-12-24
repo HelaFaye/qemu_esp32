@@ -21,10 +21,17 @@
  *              at length; on the S3 the HAL never gives the peripheral the length
  *              (spi_ll_slave_set_rx/tx_bitlen are empty), so that is the silicon's to
  *              show: check.py asserts the exact case and records the others
- *   align      with DMA the rx buffer must be word aligned and a whole number of bytes
- *              (ESP_ERR_INVALID_ARG otherwise); v5.5 does not check that its length is a
- *              multiple of 4 (spi_slave.c says why), though it rounds the RX descriptor up
- *              to one (spi_common.c): check.py records what lands past a 6-byte buffer
+ *   align      v5.5: with DMA the rx buffer must be word aligned and a whole number of
+ *              bytes (spi_slave_queue_trans: ESP_ERR_INVALID_ARG otherwise). v6.x drops that
+ *              check: each buffer goes through spicommon_dma_setup_priv_buffer, which
+ *              refuses one off the DMA alignment unless SPI_SLAVE_TRANS_DMA_BUFFER_ALIGN_AUTO
+ *              is set (ESP_ERR_INVALID_STATE, which spi_slave_queue_trans reports as
+ *              ESP_ERR_NO_MEM), and nothing checks whole bytes, so a 12-bit length is taken.
+ *              A transaction taken here is completed by the host and its result collected
+ *              (public API only) before the next case; check.py records what it got.
+ *              Neither version checks that the length is a multiple of 4
+ *              (v5.5's spi_slave.c says why), though the RX descriptor is rounded up to one
+ *              (spi_common.c): check.py records what lands past a 6-byte buffer
  *   ownership  queued descriptors belong to the driver until get_trans_result returns
  *              them, the same pointers, in order; queue_size waiting plus the armed one,
  *              then ESP_ERR_TIMEOUT; a result not retrieved in time is dropped
@@ -36,6 +43,7 @@
  * This program is free software; you can redistribute it and/or modify it under the terms
  * of the MIT licence.
  */
+#include "esp_idf_version.h"
 #include <stdio.h>
 #include <string.h>
 #include "driver/gpio.h"
@@ -211,19 +219,43 @@ static void stage_align(void)
 {
     fill(0, 0x60);
     fill(1, 0x70);
-    spi_slave_transaction_t odd_addr = { .length = 64, .rx_buffer = rx[0] + 1, .tx_buffer = tx[0] };
-    spi_slave_transaction_t odd_bits = { .length = 12, .rx_buffer = rx[0], .tx_buffer = tx[0] };
+    /* READY-marked: a version that takes one lets the host complete it */
+    spi_slave_transaction_t odd_addr = { .length = 64, .rx_buffer = rx[0] + 1, .tx_buffer = tx[0],
+                                         .user = READY_FLAG };
+    spi_slave_transaction_t odd_bits = { .length = 12, .rx_buffer = rx[0], .tx_buffer = tx[0],
+                                         .user = READY_FLAG };
     esp_err_t e_addr = spi_slave_queue_trans(SPI2_HOST, &odd_addr, 0);
     esp_err_t e_bits = spi_slave_queue_trans(SPI2_HOST, &odd_bits, 0);
-    /* six bytes (not a multiple of 4: v5.5 takes it), and a tx buffer off its word */
+    /* v6.x takes the 12-bit one. The host completes whatever was taken (check.py sends one
+     * transfer each), and its result is collected here, or it would take the next case's */
+    int taken = (e_addr == ESP_OK) + (e_bits == ESP_OK);
+    printf("contract: align_taken n=%d\n", taken);
+    unsigned bits_len = 0;
+    int bits_done = -1;
+    for (int k = 0; k < taken; k++) {
+        spi_slave_transaction_t *got;
+        esp_err_t eg = spi_slave_get_trans_result(SPI2_HOST, &got, WAIT);
+        if (eg == ESP_OK && got == &odd_bits) {
+            bits_done = 0;
+            bits_len = (unsigned)odd_bits.trans_len;
+        }
+    }
+    if (taken) {
+        printf("contract: align_drained bits_done=%d bits_len=%u", bits_done, bits_len);
+        hex("rx", rx[0], 8);
+        printf("\n");
+        fill(0, 0x60);
+    }
+    /* six bytes (not a multiple of 4: taken), and a tx buffer off its word */
     spi_slave_transaction_t six = { .length = 48, .rx_buffer = rx[0], .tx_buffer = tx[1] + 1,
                                     .user = READY_FLAG };
     esp_err_t e_six = spi_slave_queue_trans(SPI2_HOST, &six, WAIT);
     printf("contract: align ready\n");
     spi_slave_transaction_t *r;
     esp_err_t e = e_six == ESP_OK ? spi_slave_get_trans_result(SPI2_HOST, &r, WAIT) : e_six;
-    printf("contract: align odd_addr=%d odd_bits=%d six=%d done=%d len=%u canary=%d",
-           e_addr, e_bits, e_six, e, (unsigned)six.trans_len, canary_intact(rx[0], 6));
+    printf("contract: align idf=%d.%d odd_addr=%d odd_bits=%d taken=%d six=%d done=%d len=%u canary=%d",
+           ESP_IDF_VERSION_MAJOR, ESP_IDF_VERSION_MINOR, e_addr, e_bits, taken, e_six, e,
+           (unsigned)six.trans_len, canary_intact(rx[0], 6));
     hex("rx", rx[0], 8);
     printf("\n");
 }
