@@ -1,3 +1,20 @@
+## 2026-12-24 — exi-slave writes (`exi-slave-3`)
+
+The fixture gains the write half of protocol v2, as AllTheFish's P3 mock already runs it,
+with one addition for a slave that is sometimes between transactions:
+- `0x20` from idle takes the state to 3 (receiving), and the slave arms status plus room for
+  the payload;
+- the host clocks the payload only after reading state 3, or declines by deselecting after 8
+  bytes, in which case the write stays armed;
+- status byte 4 carries the result: 1 matched, 2 mismatched or short.
+
+`check.py` adds `--writes` (default 6): every third write corrupts byte 100, every third
+first declines. It checks the status, sequence numbers and result byte, and the firmware's
+reports.
+
+Local, ESP-IDF v6.1.1, `--icount 2` at 27 MHz and 1 MHz: all 6 reads and 6 writes pass.
+4 matched, 2 mismatched at byte 100, and 2 declined writes re-armed.
+
 ## 2026-12-24 — patch 0050: the EXI host's command line fits its advertised maximum
 
 The EXI host advertises 8192-byte transfers, but its 16384-byte line buffer couldn't hold

@@ -3,13 +3,16 @@
 GameCube host would under protocol v2 (main.c): a header session, polls until the status
 says ready, then the payload clocked in that same chip-select session.
 
-    firmware/exi-slave/check.py FLASH.bin WORKDIR [--hz 27000000] [--icount 2] [--reads 6]
+    firmware/exi-slave/check.py FLASH.bin WORKDIR [--hz 27000000] [--icount 2] [--reads 6] [--writes 6]
 
 Every session uses the EXI host's sel/clk/desel (patch 0047), one chip select across the
 status and the payload. Every third read first declines a ready payload (deselects after the
 8 status bytes) and polls again. Checks every payload byte against the firmware's pattern,
 the status bytes and sequence numbers, the number of polls (READY_AFTER_POLLS), INT low while
-the payload is ready, and the firmware's own reports. Prints each read's turnaround: from the
+the payload is ready, and the firmware's own reports. Then writes: a request session, then
+the payload clocked in the session whose status says receiving (state 3). Every third write
+corrupts one byte and must be reported mismatched (status byte 4 = 2, else 1); every third
+first declines the payload (deselects after 8 bytes) and must find it armed again. Prints each read's turnaround: from the
 header session's CS high to the status that said ready, in virtual time. With --icount that
 is instruction-counted CPU time, not a measurement of a real ESP32-S3.
 """
@@ -76,7 +79,8 @@ def pattern(lba, n):
 
 
 READY_AFTER_POLLS = 3                   # main.c
-STATE_IDLE, STATE_PREPARING, STATE_READY = 0, 1, 2
+STATE_IDLE, STATE_PREPARING, STATE_READY, STATE_RECEIVING = 0, 1, 2, 3
+WRITE_MATCHED, WRITE_MISMATCHED = 1, 2
 
 
 def session(h, hz, header):
@@ -95,6 +99,7 @@ def main():
     p.add_argument("--hz", type=int, default=27000000)
     p.add_argument("--icount", type=int)
     p.add_argument("--reads", type=int, default=6)
+    p.add_argument("--writes", type=int, default=6)
     a = p.parse_args()
     os.makedirs(a.work, exist_ok=True)
     sock = os.path.abspath(os.path.join(a.work, "exi.sock"))
@@ -172,6 +177,68 @@ def main():
                   % (k, lba, count, ", declined once" if declined else "",
                      "ok" if not problems else "FAIL " + "; ".join(problems),
                      "%.1f" % ((t_ready - t_hdr) / 1000) if t_ready else "-"))
+        # Writes: the request, then the payload in the session that says receiving
+        write_declines, corrupted = 0, 0
+        for k in range(a.writes):
+            lba, count = 2000 + 41 * k, 1 + k % 2
+            corrupt, decline = k % 3 == 1, k % 3 == 2
+            problems = []
+            hdr = bytes([0x20, count]) + lba.to_bytes(4, "big") + b"\0\0"
+            for _ in range(200):
+                status, _ = session(h, a.hz, hdr)
+                if status:
+                    break
+                h.ask("wait 50000")
+            if not status or status[3] != STATE_IDLE:
+                problems.append("request status %s" % (status.hex() if status else "none"))
+            elif status[2] != (last_seq + 1) & 0xFF:
+                problems.append("seq %d after %d" % (status[2], last_seq))
+            last_seq = status[2] if status else last_seq
+            payload = bytearray(pattern(lba, count * 512))
+            if corrupt:
+                payload[100] ^= 0x5A
+                corrupted += 1
+            sent, declined = False, False
+            for _ in range(400):
+                armed = h.sel()
+                st, _ = h.clk(a.hz, poll)
+                if not armed or st[:2] != b"\xa7\xf1":
+                    h.desel()
+                    h.ask("wait 20000")
+                    continue
+                if st[2] != (last_seq + 1) & 0xFF:
+                    problems.append("seq %d after %d" % (st[2], last_seq))
+                last_seq = st[2]
+                if st[3] != STATE_RECEIVING:
+                    h.desel()
+                    problems.append("state %d, not receiving" % st[3])
+                    break
+                if decline and not declined:
+                    h.desel()               # decline: the slave must arm it again
+                    declined = True
+                    write_declines += 1
+                    continue
+                h.clk(a.hz, bytes(payload))
+                h.desel()
+                sent = True
+                break
+            # The result, in the next status
+            for _ in range(200):
+                status, _ = session(h, a.hz, poll)
+                if status:
+                    break
+                h.ask("wait 50000")
+            want = WRITE_MISMATCHED if corrupt else WRITE_MATCHED
+            if not sent:
+                problems.append("payload never sent")
+            if not status or status[3] != STATE_IDLE or status[4] != want:
+                problems.append("result status %s, want byte 4 = %d" % (status.hex() if status else "none", want))
+            elif status[2] != (last_seq + 1) & 0xFF:
+                problems.append("seq %d after %d" % (status[2], last_seq))
+            last_seq = status[2] if status else last_seq
+            failures += bool(problems)
+            print("write %d: lba %d x%d%s%s: %s" % (k, lba, count, ", one byte corrupted" if corrupt else "",
+                  ", declined once" if declined else "", "ok" if not problems else "FAIL " + "; ".join(problems)))
         full = r"exi-slave: read lba \d+ x\d: (4096|8192) bits out"
         node.wait_for(full, 30, after=a.reads - 1)      # the last report follows the last read
         reports = node.count(full)
@@ -180,9 +247,18 @@ def main():
         seen = node.count(r"exi-slave: ready payload declined: 64 bits")
         print("firmware reports of a declined payload (64 bits): %d of %d" % (seen, declines))
         failures += seen != declines
+        if a.writes:
+            matched = node.count(r"exi-slave: write lba \d+ x\d: (4096|8192) bits in, matched")
+            mismatched = node.count(r"exi-slave: write lba \d+ x\d: (4096|8192) bits in, mismatched \(first at byte 100\)")
+            print("firmware reports of a full-length write: %d matched, %d mismatched at byte 100 (want %d, %d)"
+                  % (matched, mismatched, a.writes - corrupted, corrupted))
+            failures += (matched, mismatched) != (a.writes - corrupted, corrupted)
+            wseen = node.count(r"exi-slave: write payload declined: 64 bits")
+            print("firmware reports of a declined write (64 bits): %d of %d" % (wseen, write_declines))
+            failures += wseen != write_declines
     finally:
         node.stop()
-    print("exi-slave: all reads ok" if not failures else "exi-slave: %d FAILED" % failures)
+    print("exi-slave: all reads and writes ok" if not failures else "exi-slave: %d FAILED" % failures)
     sys.exit(1 if failures else 0)
 
 

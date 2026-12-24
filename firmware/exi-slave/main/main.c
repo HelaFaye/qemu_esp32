@@ -9,8 +9,9 @@
  *
  * Protocol v2. Every chip-select session starts with an 8-byte exchange: the host clocks a
  * header (opcode, count, LBA big-endian, 2 pad bytes) while the slave sends its status: A7 F1,
- * a sequence number (counting sessions), the state, then 4 reserved bytes. Readiness travels
- * in that status, so a host can poll and never needs INT:
+ * a sequence number (counting sessions), the state, the last write's result (0 none yet, 1 its
+ * bytes matched, 2 they did not or the payload was short), then 3 reserved bytes. Readiness
+ * travels in that status, so a host can poll and never needs INT:
  *
  *   state 0 idle       OP_READ (0x10, count 1-2) asks for count x 512 bytes at LBA.
  *   state 1 preparing  the next status-only sessions; OP_POLL (0x00) headers count them, and
@@ -19,14 +20,22 @@
  *                      and pulls INT low. A host that reads state 2 keeps CS low and clocks
  *                      the payload in the same session. A host that deselects after 8 bytes
  *                      has declined it (trans_len 64): the slave arms it again.
+ *   state 3 receiving  after OP_WRITE (0x20, count 1-2, from idle): the slave arms the 8 status
+ *                      bytes and room for count x 512 bytes as one transaction. A host that
+ *                      reads state 3 keeps CS low and clocks the payload in the same session;
+ *                      the slave checks it against the pattern and reports the result in byte
+ *                      4 of every later status, back in state 0. A host that deselects after 8
+ *                      bytes has declined it: the slave arms it again, the result unchanged.
  *
  * Between transactions the slave isn't armed and the host reads 0xFF: no A7 F1, try again.
- * The payload is synthetic: byte i of the read is (LBA * 31 + i * 7) & 0xFF. No SD card
+ * The payload is synthetic: byte i of a read, and of the write the slave expects, is
+ * (LBA * 31 + i * 7) & 0xFF. No SD card
  * and no Wi-Fi: this tests the SPI slave path, the polling and the turnaround, nothing else.
  *
  * This program is free software; you can redistribute it and/or modify it under the terms
  * of the MIT licence.
  */
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 #include "driver/gpio.h"
@@ -45,11 +54,13 @@
 
 #define OP_POLL         0x00
 #define OP_READ         0x10
+#define OP_WRITE        0x20
 #define MAX_SECTORS     2
 #define HEADER_LEN      8
 #define READY_AFTER_POLLS 3
 
-enum { STATE_IDLE = 0, STATE_PREPARING = 1, STATE_READY = 2 };
+enum { STATE_IDLE = 0, STATE_PREPARING = 1, STATE_READY = 2, STATE_RECEIVING = 3 };
+enum { WRITE_NONE = 0, WRITE_MATCHED = 1, WRITE_MISMATCHED = 2 };
 
 static uint8_t *rx, *tx;
 static volatile int64_t armed_us;
@@ -88,19 +99,22 @@ void app_main(void)
     printf("exi-slave: ready, protocol v2 (SPI2 slave mode 0, CS %d SCLK %d IN %d OUT %d, INT %d)\n",
            PIN_CS, PIN_SCLK, PIN_IN, PIN_OUT, PIN_INT);
 
-    uint8_t seq = 0, state = STATE_IDLE, count = 0;
+    uint8_t seq = 0, state = STATE_IDLE, count = 0, write_result = WRITE_NONE;
     uint32_t lba = 0, polls = 0;
     int64_t header_us = 0;
     for (;;) {
-        /* The status, and after it the payload once ready */
-        size_t n = (state == STATE_READY) ? (size_t)count * 512 : 0;
+        /* The status, and after it the payload once ready, or room for a write's */
+        const bool receiving = state == STATE_RECEIVING;
+        size_t n = (state == STATE_READY || receiving) ? (size_t)count * 512 : 0;
         memset(tx, 0, HEADER_LEN);
         tx[0] = 0xA7; tx[1] = 0xF1; tx[2] = seq; tx[3] = state;
+        tx[4] = write_result;
         for (size_t i = 0; i < n; i++) {
-            tx[HEADER_LEN + i] = (uint8_t)(lba * 31 + i * 7);
+            tx[HEADER_LEN + i] = receiving ? 0 : (uint8_t)(lba * 31 + i * 7);
         }
         spi_slave_transaction_t t = { .length = (HEADER_LEN + n) * 8, .rx_buffer = rx,
-                                      .tx_buffer = tx, .user = n ? (void *)1 : NULL };
+                                      .tx_buffer = tx,
+                                      .user = (n && !receiving) ? (void *)1 : NULL };
         ESP_ERROR_CHECK(spi_slave_transmit(SPI2_HOST, &t, portMAX_DELAY));
         seq++;
         uint32_t bits = (uint32_t)t.trans_len;
@@ -117,6 +131,31 @@ void app_main(void)
             }
             continue;
         }
+        if (receiving) {
+            if (bits == HEADER_LEN * 8) {
+                printf("exi-slave: write payload declined: %u bits\n", (unsigned)bits);
+                continue;
+            }
+            size_t got = bits > HEADER_LEN * 8 ? (bits - HEADER_LEN * 8) / 8 : 0;
+            size_t bad = n;
+            for (size_t i = 0; i < n && i < got; i++) {
+                if (rx[HEADER_LEN + i] != (uint8_t)(lba * 31 + i * 7)) {
+                    bad = i;
+                    break;
+                }
+            }
+            write_result = (got >= n && bad == n) ? WRITE_MATCHED : WRITE_MISMATCHED;
+            if (write_result == WRITE_MATCHED) {
+                printf("exi-slave: write lba %lu x%u: %u bits in, matched\n",
+                       (unsigned long)lba, count, (unsigned)(bits - HEADER_LEN * 8));
+            } else {
+                printf("exi-slave: write lba %lu x%u: %u bits in, mismatched (first at byte %u)\n",
+                       (unsigned long)lba, count, (unsigned)(bits - HEADER_LEN * 8),
+                       (unsigned)(got < n && bad == n ? got : bad));
+            }
+            state = STATE_IDLE;
+            continue;
+        }
         uint8_t op = rx[0], c = rx[1];
         uint32_t l = (uint32_t)rx[2] << 24 | rx[3] << 16 | rx[4] << 8 | rx[5];
         if (bits != HEADER_LEN * 8) {
@@ -131,6 +170,10 @@ void app_main(void)
             polls = 0;
             state = STATE_PREPARING;
             header_us = esp_timer_get_time();
+        } else if (op == OP_WRITE && state == STATE_IDLE && c >= 1 && c <= MAX_SECTORS) {
+            count = c;
+            lba = l;
+            state = STATE_RECEIVING;
         } else {
             printf("exi-slave: header ignored: op %02x, count %u, state %u\n", op, c, state);
         }
