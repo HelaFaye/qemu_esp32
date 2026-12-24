@@ -50,6 +50,15 @@ with `--enable-asan --enable-ubsan` and run the same tests with
 `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1`. Do this
 for a change to anything that parses what the guest or the network gives it.
 
+Last run 2026-12-24, on the series through 0050 plus 0051, with GCC's ASan and UBSan:
+- all 24 suites in `espressif-qemu.yml` ran;
+- there were no AddressSanitizer or UndefinedBehaviorSanitizer reports, the log of every suite
+  searched;
+- the first pass had two test failures in `esp32s3-exi-host-test`, both synchronisation that
+  relied on host time and both fixed by 0051. The suite then passed 5 runs of 5.
+
+The run is manual, not a CI job.
+
 The Python tools have their own: `python3 -m pytest radio/ faults/ kicad/ la/`.
 
 ## Real firmware as test cases
