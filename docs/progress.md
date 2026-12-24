@@ -1,3 +1,80 @@
+## 2026-12-24 — meshcore-bare's intermittent abort: ESP-IDF's UART HCI transport takes one packet
+
+Run [51494947981](https://github.com/HelaFaye/qemu_esp32/actions/runs/51494947981)
+(`feat/exi-slave-writes`, `f2b67d3`): `meshcore-bare` failed on attempt 1 and passed on
+attempt 2 of the same commit. node0 printed `assert failed: 0x403841d1 <cached disabled>:208`
+31 s after boot, just after its phone connected. The job's own "Decode any backtrace" step
+had failed: it looked for `toolchain-xtensa-esp32s3`, but espressif32 6.11.0 ships
+`toolchain-xtensa-esp-elf`. The artifacts are on a blob host this session can't reach, so
+the job log (all of node0's serial and HCI trace) was the evidence.
+
+### Cause
+
+Decoded against a local `build.sh` ELF whose segment sizes match CI's boot log exactly: the
+abort is `nimble/transport/uart_ll/src/hci_uart.c:208`, `ble_transport_to_ll_acl_impl`'s
+`assert(0)` when its TX pool is empty, reached from `ble_gatts_notify_custom` in the
+firmware's `mesh_runtime` task. In ESP-IDF 5.4.1 that pool has one entry (`TX_Q_SIZE =
+BLE_TRANSPORT_ACL_FROM_HS_COUNT + 1`, and `esp_nimble_cfg.h` fixes the count at 0), shared by
+commands and ACL data. The entry is drained in the caller's task. NimBLE sends ACL data under
+`ble_hs_lock` and commands under `ble_hs_hci_lock`. A phone connecting to a node that has a
+response queued (here a 0x88 RX-log push, for the LoRa packet it heard while no phone was
+connected) gets that notification from `mesh_runtime` within 10 ms, while the host task is
+sending pairing's HCI commands. node0's HCI trace shows the notification, then advertising
+off, the resolving list and privacy mode; the next notification aborted.
+
+It is in the firmware's emulator flavor, not in a QEMU model or the bumble phone. The phone's
+`GATT timeout` came after node0 had aborted. Upstream still has it: ESP-IDF master's
+`esp_nimble_cfg.h`, and esp-nimble `nimble-1.10.0-idf`. The released image is not affected:
+it uses the S3's own controller over VHCI. Full analysis and a report ready for
+espressif/esp-nimble: `bluetooth/nimble_hci_uart_lock/README.md` (not filed).
+
+### Fix
+
+- `bluetooth/nimble_hci_uart_lock/`: an ESP-IDF component that wraps
+  `ble_transport_to_ll_{acl,cmd}_impl` (`-Wl,--wrap`) in one mutex. The drain is
+  synchronous, so the entry is free whenever the mutex is, and H4 packets can't interleave.
+  The firmware's code and NimBLE's checks are unchanged.
+- `firmware/meshcore-bare/build.sh` copies it into the emulator flavor only (the stock image
+  has no wrap), then runs `check.py` on the ELF. `check.py` fails unless every call into the
+  transport goes through the wrappers; `test_check.py` covers its failure cases.
+- `firmware/meshcore-bare/stress_hci.py`: one node; the harness records the node's advert off
+  the air hub and replays it, so each of 30 cycles has a push queued when the phone connects
+  and pairs. A step in `firmware.yml`'s `meshcore-bare` job.
+- `firmware.yml`: the decode step finds addr2line in either toolchain package and also reads
+  the stress run's logs. `bluetooth/nimble_hci_uart_lock/**` now triggers the workflow.
+- AGENTS.md: NimBLE-over-UART emulator builds must link the lock.
+
+### Results (local, QEMU from the series at master `c2fe67e`)
+
+- Without the lock: `two_nodes.py` aborted 1 run in 12 (`:208`, the CI backtrace).
+  `stress_hci.py` aborted 6 runs in 6, at cycles 5–15: four at `:208`, and two at `:180`,
+  the same race the other way (`ble_transport_to_ll_cmd_impl`: LE Read Remote Version on
+  connection complete, finding the slot held by the notification).
+- With the lock: `stress_hci.py` passed 16 runs in 16 (480 pairings, each with the push).
+  `two_nodes.py` passed 30 runs in 30: 20 on the first build, and 10 after the component
+  moved to `bluetooth/`, with the same source. `check.py` passes, and fails the image
+  without the lock.
+
+### Found on the way (not fixed here: meshcore-bare's own code)
+
+- Its companion response queue (`companion.c`: `_tx_queue`, `_tx_count`) has no lock, yet
+  `mesh_runtime` (every 10 ms) and `companion_rx` (after each command) both drain it through
+  `ble_companion_flush_pending()`. A first stress design sent a command every cycle and hit
+  this in 5 runs of 10: `_tx_count` wrapped and the node sent thousands of stale
+  notifications. That is not the transport abort. The stress
+  now sends one command (setting the clock, as `two_nodes.py` does), which keeps it out of
+  the way. Worth reporting to mytechnotalent/meshcore-bare-esp32s3.
+- `hal_uart_start_tx()` ignores `uart_tx_chars()`'s return value, so a byte is lost when
+  the UART FIFO is full. It is in the upstream report; not seen here, since each packet is
+  at most 32 bytes.
+- On this QEMU, `__assert_func` reports the flash cache as disabled (`<cached disabled>`) even
+  while code runs from flash. Not investigated: the cache-status model.
+
+### Not verified
+
+- The CI run of this branch (see below). Real ESP32-S3 hardware with an external controller
+  on UART: the same window should exist there, but that is unmeasured.
+
 ## 2026-12-24 — patch 0050: the EXI host's command line fits its advertised maximum
 
 The EXI host advertises 8192-byte transfers, but its 16384-byte line buffer couldn't hold

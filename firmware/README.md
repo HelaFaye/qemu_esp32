@@ -13,7 +13,7 @@ tests and CI: [docs/testing.md](../docs/testing.md).
 
 | Firmware | Board | Scenario |
 |---|---|---|
-| [meshcore-bare-esp32s3](https://github.com/mytechnotalent/meshcore-bare-esp32s3) | ESP32-S3 + SX1262 | `meshcore-bare/two_nodes.py`: two nodes on one air (`radio/airhub.py`) bring their radios up, advertise, hear each other and store each other as contacts |
+| [meshcore-bare-esp32s3](https://github.com/mytechnotalent/meshcore-bare-esp32s3) | ESP32-S3 + SX1262 | `meshcore-bare/two_nodes.py`: two nodes on one air (`radio/airhub.py`) bring their radios up, advertise, hear each other and store each other as contacts. `meshcore-bare/stress_hci.py`: a phone reconnects and pairs 30 times while the node sends a queued notification |
 | [LilyGO T-Deck](https://github.com/Xinyuan-LilyGO/T-Deck) factory firmware | T-Deck (ST7789, GT911, keyboard, SX1262, SD, trackball, 8 MB PSRAM) | `t-deck/boot.py`: it finds its display, touch, keyboard and radio, starts Wi-Fi and draws its UI (captured from the screen); in its loop, "hello" typed on the keyboard reaches it, its radio sends, and its screen answers |
 | [LilyGO T-Display-S3](https://github.com/Xinyuan-LilyGO/T-Display-S3) factory firmware | T-Display-S3 (ST7789 on LCD_CAM's 8-bit bus, 8 MB octal PSRAM, two buttons) | `t-display-s3/check.py`: its boot animation reaches the glass; Wi-Fi starts and scans, it waits out its connect and SmartConfig timeouts (~3 minutes) and carries on without network; its clock UI comes up, and KEY turns to its next page |
 | [SlimeVR tracker](https://github.com/HelaFaye/SlimeVR-Tracker-ESP) | ESP32-S3 SuperMini (`esp32s3-supermini`, `imus=`), and `icm45686-spi` parts behind `i2spi-chain`s | Not here: its checks live in its own repository (`qemu/`), which clones this one at a pinned commit, builds the patched QEMU and imports `firmware/boards.py` |
@@ -27,8 +27,9 @@ Where a board has something QEMU can't be, an emulator build changes only that, 
 the firmware's own configuration. The ESP32-S3's Bluetooth controller is radio hardware
 inside the chip; its emulator build uses ESP-IDF's host-only Bluetooth (NimBLE or
 Bluedroid over HCI on UART1), so the firmware's real Bluetooth host talks to a virtual
-controller (`../bluetooth`) instead. The stock build is booted too, to show how far it
-gets without one.
+controller (`../bluetooth`) instead. NimBLE's UART transport needs
+`../bluetooth/nimble_hci_uart_lock` beside it (its README says why). The stock build is
+booted too, to show how far it gets without one.
 
 ## Running locally
 
@@ -37,4 +38,5 @@ patches/espressif-qemu/build.sh ~/esp-qemu
 export QEMU_XTENSA=~/esp-qemu/build/qemu-system-xtensa
 firmware/meshcore-bare/build.sh /tmp/mcb                  # PlatformIO, esptool
 firmware/meshcore-bare/two_nodes.py /tmp/mcb/emulator/flash.bin /tmp/mcb/run
+firmware/meshcore-bare/stress_hci.py /tmp/mcb/emulator/flash.bin /tmp/mcb/stress-run 30
 ```

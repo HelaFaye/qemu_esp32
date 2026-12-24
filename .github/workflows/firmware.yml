@@ -4,7 +4,7 @@ name: Firmware in QEMU
 # boards (firmware/boards.py) with the patched QEMU, and checked by its serial output.
 on:
   push:
-    paths: ["patches/espressif-qemu/**", "firmware/**", "radio/**", "faults/**", "kicad/**", ".github/workflows/firmware.yml"]
+    paths: ["patches/espressif-qemu/**", "firmware/**", "radio/**", "faults/**", "kicad/**", "bluetooth/nimble_hci_uart_lock/**", ".github/workflows/firmware.yml"]
   workflow_dispatch:
 
 jobs:
@@ -51,7 +51,9 @@ jobs:
         with:
           name: qemu-xtensa
           path: ${{ runner.temp }}/qemu
-      - name: Build the firmware (stock and emulator)
+      - name: The HCI transport lock's checker, on its own
+        run: python3 bluetooth/nimble_hci_uart_lock/test_check.py
+      - name: Build the firmware (stock and emulator; build.sh checks the emulator image's lock)
         run: firmware/meshcore-bare/build.sh "$RUNNER_TEMP/mcb"
       - name: Two nodes on one air
         env:
@@ -60,6 +62,14 @@ jobs:
         run: |
           chmod +x "$QEMU_XTENSA"
           python3 firmware/meshcore-bare/two_nodes.py "$RUNNER_TEMP/mcb/emulator/flash.bin" "$RUNNER_TEMP/mcb/run"
+      - name: Reconnects with a notification queued (the HCI transport's lock)
+        # A phone pairing while the node sends: the moment of the hci_uart.c:208 abort in
+        # run 51494947981, 30 times. build.sh already checked the lock is linked (check.py)
+        env:
+          QEMU_XTENSA: ${{ runner.temp }}/qemu/qemu-system-xtensa
+          QEMU_BIOS: ${{ runner.temp }}/qemu/bios
+        run: |
+          python3 firmware/meshcore-bare/stress_hci.py "$RUNNER_TEMP/mcb/emulator/flash.bin" "$RUNNER_TEMP/mcb/stress-run" 30
       - name: The stock build, alone (how far it gets without the S3's BLE controller)
         if: always()
         env:
@@ -81,10 +91,12 @@ jobs:
       - name: Decode any backtrace
         if: failure()
         run: |
-          for log in "$RUNNER_TEMP"/mcb/run/*.log; do
+          # espressif32 6.x ships the S3 tools in toolchain-xtensa-esp-elf
+          A2L=$(ls ~/.platformio/packages/toolchain-xtensa-esp*/bin/xtensa-esp32s3-elf-addr2line | head -1)
+          for log in "$RUNNER_TEMP"/mcb/run/*.log "$RUNNER_TEMP"/mcb/stress-run/*.log; do
+            echo "== $log"
             grep -o "Backtrace:.*" "$log" | head -1 | tr ' ' '\n' | grep -o "0x4[0-9a-f]*" | \
-              xargs -r ~/.platformio/packages/toolchain-xtensa-esp32s3/bin/xtensa-esp32s3-elf-addr2line \
-                -pfiaC -e "$RUNNER_TEMP/mcb/emulator/firmware.elf" || true
+              xargs -r "$A2L" -pfiaC -e "$RUNNER_TEMP/mcb/emulator/firmware.elf" || true
           done
       - uses: actions/upload-artifact@v4
         if: always()
