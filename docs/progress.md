@@ -1,3 +1,19 @@
+## 2026-12-24 — patch 0050: the EXI host's command line fits its advertised maximum
+
+The EXI host advertises 8192-byte transfers, but its 16384-byte line buffer couldn't hold
+8192 bytes of hex plus `xfer HZ ` or `clk HZ `. `receive()` silently dropped what didn't fit
+and ran the command anyway, so the result depended on the prefix's length:
+- an odd cut failed with `err hex bytes`;
+- an even cut clocked fewer bytes with `ok`. Locally, `clk 27000000 ` with 8192 bytes clocked
+  8185.
+
+0050 sizes the buffer from `XFER_MAX` and refuses an over-long line whole
+(`err line too long`). The new `max-transfer` qtest fails without the fix and passes with it.
+
+Local: the series 0001–0050 applies to BASE. All 24 suites in `espressif-qemu.yml` pass, 109
+tests. AllTheFish's fixture and P4 bridge use at most 1 KiB a command, so they were never
+affected. Multi-sector reads above 4 sectors (more than 4 KiB) needed this.
+
 ## 2026-12-24 — spi-slave contract under ESP-IDF v6.1.1: driver change, not a model fault
 
 Under ESP-IDF v6.1.1, AllTheFish's pin, the `align` stage failed 4 checks; v5.5.6 passed. The

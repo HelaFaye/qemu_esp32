@@ -1,0 +1,147 @@
+From 620cf8e40af41732402650f86edde7458449b3cd Mon Sep 17 00:00:00 2001
+From: HelaFaye <hela@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:26:55 +0000
+Subject: [PATCH] esp32s3.exi-host: a command line fits XFER_MAX bytes, and an
+ over-long one is refused
+
+The line buffer was 16384 bytes, but a command with the advertised
+maximum of 8192 bytes needs 16384 hex digits plus "xfer HZ " or
+"clk HZ ". receive() silently dropped what did not fit and ran the
+command anyway: depending on the prefix's length the cut hex was odd
+("err hex bytes") or whole bytes, and then fewer bytes were clocked
+with "ok" ("clk 27000000 " + 8192 bytes clocked 8185).
+
+Size the buffer from XFER_MAX (two digits a byte, a 20-digit HZ and
+the command), and refuse a line that still overflows it whole with
+"err line too long", never running it cut short.
+
+The new max-transfer qtest clocks 8192 bytes by xfer and by clk and
+gets all of them back, refuses 8193, and refuses a 20000-byte line
+whole while the next command still works. It fails without this fix.
+---
+ hw/ssi/esp32s3_exi_host.c           | 15 +++++++-
+ tests/qtest/esp32s3-exi-host-test.c | 58 +++++++++++++++++++++++++++++
+ 2 files changed, 71 insertions(+), 2 deletions(-)
+
+diff --git a/hw/ssi/esp32s3_exi_host.c b/hw/ssi/esp32s3_exi_host.c
+index 15f1f6d..43d06fd 100644
+--- a/hw/ssi/esp32s3_exi_host.c
++++ b/hw/ssi/esp32s3_exi_host.c
+@@ -50,8 +50,10 @@
+ #define TYPE_ESP32S3_EXI_HOST "esp32s3.exi-host"
+ OBJECT_DECLARE_SIMPLE_TYPE(ESP32S3ExiHostState, ESP32S3_EXI_HOST)
+ 
+-#define LINE_MAX_LEN    16384           /* "xfer HZ" and up to ~8 KB of hex */
+ #define XFER_MAX        8192
++/* A command with XFER_MAX bytes of hex fits whole: "xfer "/"clk ", HZ (at most 20 digits),
++ * a space, two hex digits a byte, and the terminator */
++#define LINE_MAX_LEN    (2 * XFER_MAX + 64)
+ 
+ typedef enum { IDLE, XFER, WAIT, WAITINT, CLK, DESEL } Busy;
+ 
+@@ -68,6 +70,7 @@ struct ESP32S3ExiHostState {
+     qemu_irq int_in;
+ 
+     char line[LINE_MAX_LEN];
++    bool line_overflow;                 /* this line outgrew line[]: refuse it whole */
+     size_t line_len;
+     Busy busy;
+     QEMUTimer *timer;
+@@ -273,9 +276,17 @@ static void receive(void *opaque, const uint8_t *buf, int size)
+         if (c == '\n' || c == '\r') {
+             s->line[s->line_len] = 0;
+             s->line_len = 0;
+-            command(s, s->line);
++            if (s->line_overflow) {
++                /* Never run a command cut short: its hex could still be whole bytes */
++                s->line_overflow = false;
++                say(s, "err line too long\n");
++            } else {
++                command(s, s->line);
++            }
+         } else if (s->line_len < LINE_MAX_LEN - 1) {
+             s->line[s->line_len++] = c;
++        } else {
++            s->line_overflow = true;
+         }
+     }
+ }
+diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-test.c
+index 6451090..ea7f768 100644
+--- a/tests/qtest/esp32s3-exi-host-test.c
++++ b/tests/qtest/esp32s3-exi-host-test.c
+@@ -331,6 +331,63 @@ static void test_session_unarmed_and_errors(void)
+     stop(&h);
+ }
+ 
++/* The advertised maximum, 8192 bytes, fits the command line whole: every byte is clocked
++ * and comes back (from an unarmed slave, 0xFF each). One more byte is refused, and a line too
++ * long for any command is refused whole, never run cut short; the next command still works. */
++static char *hex_of(size_t n, char c)
++{
++    char *h = g_malloc(n * 2 + 1);
++    memset(h, c, n * 2);
++    h[n * 2] = 0;
++    return h;
++}
++
++/* "ok PREFIX" then n bytes of 0xFF in hex, then " t=" */
++static void assert_ff_reply(const char *r, const char *prefix, size_t n)
++{
++    g_assert(g_str_has_prefix(r, prefix));
++    const char *hex = r + strlen(prefix), *end = strchr(hex, ' ');
++    g_assert_nonnull(end);
++    g_assert_cmpuint(end - hex, ==, n * 2);
++    for (const char *p = hex; p < end; p++) {
++        g_assert_cmpint(*p, ==, 'f');
++    }
++    g_assert(g_str_has_prefix(end, " t="));
++}
++
++static void test_max_transfer(void)
++{
++    Host h = start();
++    slave_setup(h.qts);
++    g_autofree char *max = hex_of(8192, '5');
++    g_autofree char *over = hex_of(8193, '5');
++
++    g_autofree char *cmd = g_strdup_printf("xfer 27000000 %s", max);
++    g_autofree char *x = ask(&h, cmd);
++    assert_ff_reply(x, "ok 0 ", 8192);      /* xfer answers the armed flag first */
++    g_autofree char *cmd_over = g_strdup_printf("xfer 27000000 %s", over);
++    g_autofree char *xo = ask(&h, cmd_over);
++    g_assert_cmpstr(xo, ==, "err hex bytes");
++
++    g_autofree char *s0 = ask(&h, "sel");
++    g_assert(g_str_has_prefix(s0, "ok 0 t="));
++    /* "clk 27000000 " is 13 characters: a line cut short there is still whole hex bytes */
++    g_autofree char *cmd_clk = g_strdup_printf("clk 27000000 %s", max);
++    g_autofree char *c = ask(&h, cmd_clk);
++    assert_ff_reply(c, "ok ", 8192);
++    g_autofree char *d = ask(&h, "desel");
++    g_assert(g_str_has_prefix(d, "ok 0 t="));
++
++    /* Longer than any command: refused whole, and nothing of it is clocked */
++    g_autofree char *junk = hex_of(20000, '5');
++    g_autofree char *cmd_long = g_strdup_printf("xfer 27000000 %s", junk);
++    g_autofree char *l = ask(&h, cmd_long);
++    g_assert_cmpstr(l, ==, "err line too long");
++    g_autofree char *t = ask(&h, "time");
++    g_assert(g_str_has_prefix(t, "time "));
++    stop(&h);
++}
++
+ /* Two linked descriptors in each direction; RX ends part-way through its last buffer. */
+ static void test_dma_chained_descriptors(void)
+ {
+@@ -475,6 +532,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/esp32s3/exi-host/buffer", test_buffer);
+     qtest_add_func("/esp32s3/exi-host/dma", test_dma);
+     qtest_add_func("/esp32s3/exi-host/dma-chained-descriptors", test_dma_chained_descriptors);
++    qtest_add_func("/esp32s3/exi-host/max-transfer", test_max_transfer);
+     qtest_add_func("/esp32s3/exi-host/soft-reset-pending-transfer", test_soft_reset_pending_transfer);
+     qtest_add_func("/esp32s3/exi-host/dma-bitlen", test_dma_bitlen);
+     qtest_add_func("/esp32s3/exi-host/wait-and-int", test_wait_and_int);
+-- 
+2.43.0
+
