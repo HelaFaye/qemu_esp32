@@ -16,7 +16,8 @@ The QEMU model raises SOF every 1 ms of virtual time while a host is attached.
 
 Local, ESP-IDF v6.1.1:
 - `check.py` passes at both clocks, with 17 of 17 reports on UART0;
-- P4 passed 40 of 40 runs.
+- P4, 40 runs: no report line lost in any. 39 passed; the other crashed in the AllTheFish
+  runner's trace polling, since fixed.
 
 The 27 MHz read turnaround under `--icount 2` fell from about 4000 to about 420 µs of virtual
 time. The console `printf` was in the loop.

@@ -63,7 +63,8 @@ runs was not reproduced in 120 further runs.
 
 Since the change (local, ESP-IDF v6.1.1):
 - `check.py` passes at 27 MHz and 1 MHz, with all 17 reports on UART0 and none on USB;
-- P4 passed 40 of 40 runs.
+- P4, 40 runs: no report line lost in any. 39 passed; the other crashed in the AllTheFish
+  runner's trace polling, a runner bug since fixed (HelaFaye/dolphin `0a7a2d6`).
 
 A side effect: the read turnaround at 27 MHz, under `--icount 2`, fell from about 4000 µs to
 about 420 µs of virtual time. The USB console's `printf` had been delaying the loop between
