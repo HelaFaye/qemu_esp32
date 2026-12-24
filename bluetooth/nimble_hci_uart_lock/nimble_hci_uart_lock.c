@@ -3,8 +3,8 @@
  *
  * For a firmware's QEMU build with the NimBLE host on a UART to vbt's virtual controller
  * (BT_CONTROLLER_DISABLED, BT_NIMBLE_TRANSPORT_UART: ../README.md). That transport
- * (nimble/transport/uart_ll/src/hci_uart.c) has room for one outbound packet: TX_Q_SIZE is BLE_TRANSPORT_ACL_FROM_HS_COUNT + 1, and
- * esp_nimble_cfg.h fixes that count at 0. ble_transport_to_ll_{cmd,acl}_impl() take the
+ * (nimble/transport/uart_ll/src/hci_uart.c) has room for one outbound packet: TX_Q_SIZE
+ * is BLE_TRANSPORT_ACL_FROM_HS_COUNT + 1, and esp_nimble_cfg.h fixes that count at 0. ble_transport_to_ll_{cmd,acl}_impl() take the
  * slot, then drain it in the caller's own task through hal_uart_start_tx(), and assert(0)
  * if the slot is taken. NimBLE serializes its HCI commands, but not ACL data against
  * them: ble_gatts_notify_custom() sends from whatever task calls it. So an application

@@ -70,10 +70,17 @@ espressif/esp-nimble: `bluetooth/nimble_hci_uart_lock/README.md` (not filed).
 - On this QEMU, `__assert_func` reports the flash cache as disabled (`<cached disabled>`) even
   while code runs from flash. Not investigated: the cache-status model.
 
+### CI evidence
+
+- Firmware in QEMU [51507326577](https://github.com/HelaFaye/qemu_esp32/actions/runs/51507326577)
+  on `aa52760` (branch `claude/youthful-pasteur-5dv8gg`): `meshcore-bare` passed. Its log
+  shows `test_check.py`'s four cases, `check: ok` on the built ELF, `two_nodes.py` all ok,
+  and `stress_hci.py` `cycles: 30 of 30`.
+
 ### Not verified
 
-- The CI run of this branch (see below). Real ESP32-S3 hardware with an external controller
-  on UART: the same window should exist there, but that is unmeasured.
+- Real ESP32-S3 hardware with an external controller on UART: the same window should exist
+  there, but that is unmeasured.
 
 ## 2026-12-24 — patch 0050: the EXI host's command line fits its advertised maximum
 
