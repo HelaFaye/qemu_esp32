@@ -8,7 +8,7 @@ when a transaction marked READY is armed, `post_trans_cb` releases it). The cont
 on core 1, so "the core that initialized the slave" is not the default.
 
 ```sh
-firmware/spi-slave-contract/build.sh out                     # ESP-IDF v5.5.6 sourced
+firmware/spi-slave-contract/build.sh out                     # ESP-IDF v5.5.6 or v6.1.1 sourced
 firmware/spi-slave-contract/check.py out/flash.bin run       # no -icount: see below
 ```
 
@@ -23,7 +23,7 @@ The contract comes from ESP-IDF v5.5.6: `docs/en/api-reference/peripherals/spi_s
 | CS defines an atomic transaction | framing | two 4-byte CS frames into two 8-byte descriptors are two transactions, each with its own bytes and the same length; not merged |
 | The host must wait for readiness | ready | before the slave is armed READY is high and a transfer is not taken; once armed READY goes low and the next transfer is; only it completes; a host waiting for READY when the slave never arms times out |
 | `trans_len` against the descriptor | translen | an exact transfer reports `length`; short, exact and overlong transfers write nothing past the descriptor; an overlong one delivers its first `length` bits |
-| DMA buffer rules | align | an rx buffer off its word, or a length that is not whole bytes: `ESP_ERR_INVALID_ARG`; a 6-byte rx length and a tx buffer off its word are taken by v5.5, the 6 bytes arrive, and MISO comes from the odd tx address |
+| DMA buffer rules | align | by ESP-IDF major version, and an unreviewed one fails. **v5.x**: an rx buffer off its word, or a length that is not whole bytes, is refused by `spi_slave_queue_trans` (`ESP_ERR_INVALID_ARG`). **v6.x**: that check is gone; each buffer goes through `spicommon_dma_setup_priv_buffer`, which refuses one off the DMA alignment unless `SPI_SLAVE_TRANS_DMA_BUFFER_ALIGN_AUTO` is set (`ESP_ERR_INVALID_STATE`, reported as `ESP_ERR_NO_MEM`), and a 12-bit length is taken; the host completes it and it comes back as itself (its `trans_len` and bytes are recorded, not asserted). Both: a 6-byte rx length and a tx buffer off its word are taken, the 6 bytes arrive, and MISO comes from the odd tx address |
 | Queued descriptors belong to the driver | ownership | `queue_size` 2 takes two waiting plus the armed one and refuses a fourth (`ESP_ERR_TIMEOUT`); no result before a transfer; results are the queued descriptors, the same pointers, in order; a result not retrieved while the `queue_size`-deep result queue was full is dropped (the ISR does not check its `xQueueSendFromISR`); once retrieved, the queue takes more |
 | The ISR runs on the core that initialized the slave | isrcore | callbacks on core 1 with the default affinity (init on core 1), on core 0 with `isr_cpu_id` 0; with interrupts off on the ISR's core for 1.5 s, a transfer still happens (armed before) but its completion waits until they are on |
 | Callbacks run in interrupt context | callbacks | `post_setup_cb` and `post_trans_cb` ran in interrupt context every time |
@@ -55,3 +55,28 @@ The contract comes from ESP-IDF v5.5.6: `docs/en/api-reference/peripherals/spi_s
 - Espressif specifies slave operation up to 60 MHz under its stated clock conditions; nothing
   here shows a board is electrically reliable at 27 or 32 MHz. That is a logic analyzer's and a
   real host's to show.
+
+## ESP-IDF v6.1.1 (2026-12-24)
+
+Under v6.1.1 the `align` stage failed 4 checks while v5.5.6 passed. The cause was the driver,
+not the model. v6.x removed `spi_slave_queue_trans`'s check that a DMA rx buffer is
+word-aligned and a whole number of bytes. Each buffer now goes through
+`spicommon_dma_setup_priv_buffer` (`esp_driver_spi/src/gpspi/spi_common.c`). Two differences
+follow:
+- a buffer off the DMA alignment is refused with `ESP_ERR_NO_MEM`, which is
+  `spi_slave_queue_trans`'s `SPI_CHECK` wrapping the setup's `ESP_ERR_INVALID_STATE`;
+- a 12-bit length is accepted.
+
+The accepted 12-bit transaction then took the host's next transfer, in place of the six-byte
+case's. That caused the other two failures.
+
+The stage now:
+- asserts each version's rules;
+- has the host complete any transaction a version accepted, collecting its result through the
+  public API. `spi_slave_queue_reset` is private (`esp_private/spi_slave_internal.h`), so it
+  isn't used.
+
+Recorded, not asserted, under both versions: the model writes up to the next 4-byte boundary
+past an rx length. That's 2 bytes past a 6-byte buffer, and 4 bytes for the 12-bit
+transaction, which reports `trans_len` 15. Firmware should size DMA rx buffers to a multiple of
+4 bytes whatever the version; the silicon's behaviour past the length is unmeasured.

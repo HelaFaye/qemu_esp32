@@ -1,3 +1,22 @@
+## 2026-12-24 — spi-slave contract under ESP-IDF v6.1.1: driver change, not a model fault
+
+Under ESP-IDF v6.1.1, AllTheFish's pin, the `align` stage failed 4 checks; v5.5.6 passed. The
+cause is a deliberate driver change:
+- v6.x dropped `spi_slave_queue_trans`'s word-aligned, whole-bytes rx check;
+- buffers go through `spicommon_dma_setup_priv_buffer` instead, so a misaligned rx buffer gets
+  `ESP_ERR_NO_MEM` (wrapping `ESP_ERR_INVALID_STATE`) and a 12-bit length is accepted;
+- the accepted transaction then took the host's next transfer, which caused the other two
+  failures.
+
+The stage now asserts each major version's rules, and an unreviewed version fails. The host
+completes anything a version accepts, through the public API only.
+
+The `exi-slave` CI job becomes a matrix over v5.5.6 and v6.1.1.
+
+Local, v6.1.1: the contract passes, all stages. Recorded under both versions: the model writes
+up to the next 4-byte boundary past an rx length. Details are in
+`firmware/spi-slave-contract/README.md`.
+
 ## 2026-12-23 — PR #8 brought up to master (through PR #7): its patch is now 0049
 
 PR #7's patch became 0048 on top of master's 0045–0047. This branch's GPIO input-matrix patch, numbered 0046, is

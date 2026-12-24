@@ -21,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from boards import boot  # noqa: E402
 
-ESP_OK, ESP_ERR_INVALID_ARG, ESP_ERR_TIMEOUT = 0, 0x102, 0x107
+ESP_OK, ESP_ERR_NO_MEM, ESP_ERR_INVALID_ARG, ESP_ERR_TIMEOUT = 0, 0x101, 0x102, 0x107
 
 
 class ExiHost:
@@ -143,12 +143,40 @@ def translen(r):
 
 
 def align(r):
+    # A version that takes a transaction it should refuse has it completed first
+    taken = int(r.report("align_taken")["n"])
+    drained = None
+    for _ in range(taken):
+        r.send(bytes(range(0x41, 0x49)))
+    if taken:
+        drained = r.report("align_drained")
     r.wait("align ready")
     armed, back, _ = r.send(bytes(range(0x51, 0x59)))
     v = r.report("align")
-    r.check("rx buffer off its word: refused (ESP_ERR_INVALID_ARG)", int(v["odd_addr"]) == ESP_ERR_INVALID_ARG, v)
-    r.check("rx length not a whole number of bytes: refused", int(v["odd_bits"]) == ESP_ERR_INVALID_ARG, v)
-    r.check("6 bytes (not a multiple of 4) and a tx buffer off its word: taken by v5.5", v["six"] == "0" and v["done"] == "0", v)
+    # The driver's rules differ by major version (main.c says where in each): only the
+    # reviewed ones are accepted, so a new driver cannot pass unread
+    major = int(v["idf"].split(".")[0])
+    if major == 5:
+        r.check("ESP-IDF %s: rx buffer off its word refused (ESP_ERR_INVALID_ARG)" % v["idf"],
+                int(v["odd_addr"]) == ESP_ERR_INVALID_ARG, v)
+        r.check("... and a length not a whole number of bytes refused (ESP_ERR_INVALID_ARG)",
+                int(v["odd_bits"]) == ESP_ERR_INVALID_ARG and v["taken"] == "0", v)
+    elif major == 6:
+        r.check("ESP-IDF %s: rx buffer off the DMA alignment refused without ALIGN_AUTO"
+                " (ESP_ERR_NO_MEM, from the priv-buffer setup's ESP_ERR_INVALID_STATE)" % v["idf"],
+                int(v["odd_addr"]) == ESP_ERR_NO_MEM, v)
+        r.check("... and a 12-bit length taken (v6 does not check whole bytes), alone",
+                int(v["odd_bits"]) == 0 and v["taken"] == "1", v)
+        r.check("... it completes as itself once the host clocks it",
+                drained is not None and drained["bits_done"] == "0", drained)
+        # Not asserted: what a 12-bit transaction gets. The S3's HAL gives the peripheral no
+        # length and the RX descriptor is rounded up to 4 bytes; the silicon decides.
+        if drained:
+            print("        UNVERIFIED (S3 silicon decides): the 12-bit transaction reports"
+                  " trans_len %s; rx then %s" % (drained["bits_len"], drained["rx"]))
+    else:
+        r.check("ESP-IDF %s: the DMA buffer rules are reviewed for this version" % v["idf"], False, v)
+    r.check("6 bytes (not a multiple of 4) and a tx buffer off its word: taken", v["six"] == "0" and v["done"] == "0", v)
     r.check("... it receives its 6 bytes", v["rx"][:12] == "515253545556", v)
     # Not asserted: past a 6-byte buffer. ESP-IDF rounds the RX DMA descriptor up to 4 bytes
     # (spi_common.c, spicommon_dma_desc_setup_link) and the S3's HAL gives the peripheral no
