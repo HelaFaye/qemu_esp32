@@ -1,3 +1,27 @@
+## 2026-12-24 — exi-slave reports on UART0
+
+The fixture's `exi-slave:` reports now go to UART0 through the UART driver, which blocks
+rather than drops. Before, they went to the USB-Serial-JTAG console, which ESP-IDF silently
+drops while its SOF-based connection monitor judges the host gone. That happens on hardware
+too.
+
+Under AllTheFish's P4 harness, the console lost a report line in 2 of 21 runs. A diagnostic
+build counted one failed `printf` (`EIO`) where the line went missing. The trigger was not
+reproduced in 120 further runs:
+- 60 with a tick-gap diagnostic (at most 2.0 ms);
+- 40 with the unmodified firmware;
+- 20 with the host saturated.
+
+The QEMU model raises SOF every 1 ms of virtual time while a host is attached.
+
+Local, ESP-IDF v6.1.1:
+- `check.py` passes at both clocks, with 17 of 17 reports on UART0;
+- P4, 40 runs: no report line lost in any. 39 passed; the other crashed in the AllTheFish
+  runner's trace polling, since fixed.
+
+The 27 MHz read turnaround under `--icount 2` fell from about 4000 to about 420 µs of virtual
+time. The console `printf` was in the loop.
+
 ## 2026-12-24 — exi-slave writes (`exi-slave-3`)
 
 The fixture gains the write half of protocol v2, as AllTheFish's P3 mock already runs it,

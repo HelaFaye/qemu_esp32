@@ -36,10 +36,12 @@
  * of the MIT licence.
  */
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include "driver/gpio.h"
 #include "driver/spi_slave.h"
+#include "driver/uart.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -63,6 +65,30 @@ enum { STATE_IDLE = 0, STATE_PREPARING = 1, STATE_READY = 2, STATE_RECEIVING = 3
 enum { WRITE_NONE = 0, WRITE_MATCHED = 1, WRITE_MISMATCHED = 2 };
 
 static uint8_t *rx, *tx;
+
+/* Reports ("exi-slave: ...") go to UART0, which blocks rather than drops: ESP-IDF's USB-Serial-
+ * JTAG console drops all output while its SOF-based connection monitor judges the host gone,
+ * on hardware as in QEMU, so a test that counts reports cannot rely on it. The console (USB)
+ * keeps ESP-IDF's own boot and log output. UART0 TX is GPIO43. */
+#define REPORT_UART     UART_NUM_0
+#define REPORT_BAUD     115200
+
+static void report(const char *fmt, ...)
+{
+    char line[160];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return;
+    }
+    if ((size_t)n >= sizeof(line)) {
+        n = sizeof(line) - 1;
+        line[n - 1] = '\n';
+    }
+    uart_write_bytes(REPORT_UART, line, n);    /* no TX ring buffer: blocks until in the FIFO */
+}
 static volatile int64_t armed_us;
 
 /* After the driver arms a transaction: for the ready payload, INT goes low (data ready) */
@@ -84,6 +110,14 @@ void app_main(void)
     gpio_config(&io);
     gpio_set_level(PIN_INT, 1);
 
+    uart_config_t uc = {
+        .baud_rate = REPORT_BAUD, .data_bits = UART_DATA_8_BITS, .parity = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1, .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .source_clk = UART_SCLK_DEFAULT,
+    };
+    ESP_ERROR_CHECK(uart_driver_install(REPORT_UART, 256, 0, 0, NULL, 0));
+    ESP_ERROR_CHECK(uart_param_config(REPORT_UART, &uc));
+
     const size_t max_len = HEADER_LEN + MAX_SECTORS * 512;
     spi_bus_config_t bus = {
         .mosi_io_num = PIN_IN, .miso_io_num = PIN_OUT, .sclk_io_num = PIN_SCLK,
@@ -96,7 +130,7 @@ void app_main(void)
     ESP_ERROR_CHECK(spi_slave_initialize(SPI2_HOST, &bus, &slv, SPI_DMA_CH_AUTO));
     rx = heap_caps_malloc(max_len, MALLOC_CAP_DMA);
     tx = heap_caps_malloc(max_len, MALLOC_CAP_DMA);
-    printf("exi-slave: ready, protocol v2 (SPI2 slave mode 0, CS %d SCLK %d IN %d OUT %d, INT %d)\n",
+    report("exi-slave: ready, protocol v2 (SPI2 slave mode 0, CS %d SCLK %d IN %d OUT %d, INT %d)\n",
            PIN_CS, PIN_SCLK, PIN_IN, PIN_OUT, PIN_INT);
 
     uint8_t seq = 0, state = STATE_IDLE, count = 0, write_result = WRITE_NONE;
@@ -122,18 +156,18 @@ void app_main(void)
         if (state == STATE_READY) {
             gpio_set_level(PIN_INT, 1);
             if (bits >= (HEADER_LEN + n) * 8) {
-                printf("exi-slave: read lba %lu x%u: %u bits out, armed %lld us after the header\n",
+                report("exi-slave: read lba %lu x%u: %u bits out, armed %lld us after the header\n",
                        (unsigned long)lba, count, (unsigned)(bits - HEADER_LEN * 8),
                        armed_us - header_us);
                 state = STATE_IDLE;
             } else {
-                printf("exi-slave: ready payload declined: %u bits\n", (unsigned)bits);
+                report("exi-slave: ready payload declined: %u bits\n", (unsigned)bits);
             }
             continue;
         }
         if (receiving) {
             if (bits == HEADER_LEN * 8) {
-                printf("exi-slave: write payload declined: %u bits\n", (unsigned)bits);
+                report("exi-slave: write payload declined: %u bits\n", (unsigned)bits);
                 continue;
             }
             size_t got = bits > HEADER_LEN * 8 ? (bits - HEADER_LEN * 8) / 8 : 0;
@@ -146,10 +180,10 @@ void app_main(void)
             }
             write_result = (got >= n && bad == n) ? WRITE_MATCHED : WRITE_MISMATCHED;
             if (write_result == WRITE_MATCHED) {
-                printf("exi-slave: write lba %lu x%u: %u bits in, matched\n",
+                report("exi-slave: write lba %lu x%u: %u bits in, matched\n",
                        (unsigned long)lba, count, (unsigned)(bits - HEADER_LEN * 8));
             } else {
-                printf("exi-slave: write lba %lu x%u: %u bits in, mismatched (first at byte %u)\n",
+                report("exi-slave: write lba %lu x%u: %u bits in, mismatched (first at byte %u)\n",
                        (unsigned long)lba, count, (unsigned)(bits - HEADER_LEN * 8),
                        (unsigned)(got < n && bad == n ? got : bad));
             }
@@ -159,7 +193,7 @@ void app_main(void)
         uint8_t op = rx[0], c = rx[1];
         uint32_t l = (uint32_t)rx[2] << 24 | rx[3] << 16 | rx[4] << 8 | rx[5];
         if (bits != HEADER_LEN * 8) {
-            printf("exi-slave: header ignored: %u bits\n", (unsigned)bits);
+            report("exi-slave: header ignored: %u bits\n", (unsigned)bits);
         } else if (op == OP_POLL) {
             if (state == STATE_PREPARING && ++polls >= READY_AFTER_POLLS) {
                 state = STATE_READY;
@@ -175,7 +209,7 @@ void app_main(void)
             lba = l;
             state = STATE_RECEIVING;
         } else {
-            printf("exi-slave: header ignored: op %02x, count %u, state %u\n", op, c, state);
+            report("exi-slave: header ignored: op %02x, count %u, state %u\n", op, c, state);
         }
     }
 }
