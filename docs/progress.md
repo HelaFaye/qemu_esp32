@@ -82,6 +82,65 @@ espressif/esp-nimble: `bluetooth/nimble_hci_uart_lock/README.md` (not filed).
 - Real ESP32-S3 hardware with an external controller on UART: the same window should exist
   there, but that is unmeasured.
 
+## 2026-12-24 — ASan/UBSan run of the QEMU model tests; patch 0051
+
+The model code changed in 0047 (EXI host and GP-SPI persistent chip select) and 0050 (the
+EXI host's line buffer), so `docs/testing.md` asks for a sanitizer run. A second build was
+configured with `--enable-asan --enable-ubsan`. All 24 suites ran with
+`ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1`, and each log
+was searched for sanitizer reports.
+
+- **No AddressSanitizer or UndefinedBehaviorSanitizer report in any suite.** 23 suites passed
+  first time.
+- **`esp32s3-exi-host-test` failed twice on test synchronisation**, which relied on host time
+  in a slower build:
+  - `soft-reset-pending-transfer`'s 50 µs sleep lost a race to the reset;
+  - `read_reply`'s try limit of about 1 s ran out on `max-transfer`'s 16 KiB line.
+- **0051 fixes both.** The first test now waits for the received byte in W0; the second uses a
+  30 s host-time bound for hangs. Under the sanitizers the suite then passed 5 runs of 5, and
+  the normal build passes too.
+
+## 2026-12-24 — exi-slave reports on UART0
+
+The fixture's `exi-slave:` reports now go to UART0 through the UART driver, which blocks
+rather than drops. Before, they went to the USB-Serial-JTAG console, which ESP-IDF silently
+drops while its SOF-based connection monitor judges the host gone. That happens on hardware
+too.
+
+Under AllTheFish's P4 harness, the console lost a report line in 2 of 21 runs. A diagnostic
+build counted one failed `printf` (`EIO`) where the line went missing. The trigger was not
+reproduced in 120 further runs:
+- 60 with a tick-gap diagnostic (at most 2.0 ms);
+- 40 with the unmodified firmware;
+- 20 with the host saturated.
+
+The QEMU model raises SOF every 1 ms of virtual time while a host is attached.
+
+Local, ESP-IDF v6.1.1:
+- `check.py` passes at both clocks, with 17 of 17 reports on UART0;
+- P4, 40 runs: no report line lost in any. 39 passed; the other crashed in the AllTheFish
+  runner's trace polling, since fixed.
+
+The 27 MHz read turnaround under `--icount 2` fell from about 4000 to about 420 µs of virtual
+time. The console `printf` was in the loop.
+
+## 2026-12-24 — exi-slave writes (`exi-slave-3`)
+
+The fixture gains the write half of protocol v2, as AllTheFish's P3 mock already runs it,
+with one addition for a slave that is sometimes between transactions:
+- `0x20` from idle takes the state to 3 (receiving), and the slave arms status plus room for
+  the payload;
+- the host clocks the payload only after reading state 3, or declines by deselecting after 8
+  bytes, in which case the write stays armed;
+- status byte 4 carries the result: 1 matched, 2 mismatched or short.
+
+`check.py` adds `--writes` (default 6): every third write corrupts byte 100, every third
+first declines. It checks the status, sequence numbers and result byte, and the firmware's
+reports.
+
+Local, ESP-IDF v6.1.1, `--icount 2` at 27 MHz and 1 MHz: all 6 reads and 6 writes pass.
+4 matched, 2 mismatched at byte 100, and 2 declined writes re-armed.
+
 ## 2026-12-24 — patch 0050: the EXI host's command line fits its advertised maximum
 
 The EXI host advertises 8192-byte transfers, but its 16384-byte line buffer couldn't hold
