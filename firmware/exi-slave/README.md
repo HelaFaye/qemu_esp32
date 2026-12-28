@@ -26,7 +26,8 @@ for one, drives EXI channel 2's interrupt from SP1. The contract is in AllTheFis
    the payload is ready.
 4. **Ready.** The slave arms the 8 status bytes, with state 2 (ready), and the payload as one
    transaction, and pulls INT low. The host keeps CS low after reading state 2 and clocks the
-   payload in the same session.
+   payload in the same session. INT goes low in the driver's `post_setup_cb`, just after the
+   transaction is armed, so a host can read state 2 a moment before INT falls.
 5. **Declining.** A host that deselects after 8 bytes has declined the payload; the slave
    sees a 64-bit transfer and arms the payload again.
 6. **Write request.** `0x20` with count 1–2, from idle, takes the state to 3 (receiving). The
@@ -88,7 +89,8 @@ that same session. Every third read first declines the ready payload. It checks:
 - every payload byte;
 - the status bytes and their sequence numbers;
 - exactly 3 polls in the preparing state;
-- INT low while the payload is ready, and high again after;
+- INT low while the payload is ready (within `INT_ASSERT_NS`, 100 µs, of the status saying
+  so), and high again after;
 - the firmware's own reports: the full length of every read, and 64 bits for every decline.
 
 Then it runs writes (`--writes`, 6 by default): the request, then the payload in the session

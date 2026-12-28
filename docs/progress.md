@@ -1,3 +1,81 @@
+## 2026-12-28 — exi-slave's intermittent "seq N after N": TRANS_DONE run late under -icount (patch 0052)
+
+`exi-slave (v5.5.6)` failed once in Firmware in QEMU run
+[52360926006](https://github.com/HelaFaye/qemu_esp32/actions/runs/52360926006) (PR #22, which
+doesn't touch exi-slave), then passed on its re-run: `read 2: lba 1074 x1, declined once: FAIL
+seq 11 after 11; 4 preparing polls`.
+
+### Cause: the GP-SPI slave model, not ESP-IDF
+
+Reproduced with master `3a55c63`: exi-slave built in `espressif/idf:v5.5.6`, QEMU from the
+series (0001–0051), `check.py --icount 2`. On an idle host the bug showed once in about 8,000
+reads (`--reads 200`, one run in 40). With 8–16 runs in parallel on 4 cores it showed more often:
+2 of 240 runs in one loaded batch.
+
+A scratch trace of the slave model caught both loaded failures at the same moment: the host's
+`desel` was answered, its next `sel` came 2.4 µs (virtual) later, and the slave's TRANS_DONE,
+due 1 ns after CS high, was still pending. So `CMD.USR` was still set, and `sel` armed a session
+from the transaction that had just ended: the host read the same status (seq) twice, and the
+firmware saw one transaction for two of the host's sessions (hence one extra preparing poll).
+None of about 100 passing runs had a `sel` with TRANS_DONE pending.
+
+Why: under `-icount` the TCG vCPU runs guest code while the main loop handles chardev input. So
+virtual time moves during an `esp32s3.exi-host` command, and the host can't count on one virtual
+timer having run before another. Two traced variants: the host timed its `desel` answer from the
+command's own clock reading (`now + 2`) while `esp32s3_gpspi_slave_deselect()` read the clock
+again (`now' + 1`), which was later than the answer 4 times in 245,664 desels (by up to 615 ns);
+and a TRANS_DONE that was due could still be pending when the next command arrived (the failures).
+
+ESP-IDF v5.5.6 vs v6.1.1: their `spi_slave` ISRs re-arm in the same order (reset, DMA re-link,
+`restore_cs`, `user_start`, `post_setup_cb`), and `freeze_cs`/`restore_cs` do nothing on the S3.
+That only v5.5.6 failed in CI is most likely exposure: the bug is rare and timing-dependent.
+
+### Fix: patch 0052
+
+- `esp32s3_gpspi_slave_select()` first completes a TRANS_DONE still due: CS falls again only
+  after it rose, so a slave is never armed by a transaction that ended.
+- `esp32s3_gpspi_slave_deselect()` takes TRANS_DONE's absolute time and
+  `esp32s3_gpspi_slave_transfer()` the master's `now`: the EXI host orders its answers against
+  TRANS_DONE from one clock reading (`desel`: `now + 1`, then the answer at `now + 2`).
+- Regression qtest `/esp32s3/exi-host/session-late-trans-done`: the race needs two threads, which
+  qtest doesn't have, so a test property `trans-done-delay-ns` (default 0) on `esp32s3.gpspi`
+  holds TRANS_DONE back. The next `sel` must answer `ok 0` (unarmed), with TRANS_DONE raised,
+  `DATA_BITLEN` 64 and 0xFF clocked back. It fails without the `slave_select` change (`ok 1`).
+
+### A second intermittent failure in the same check: "INT not low while ready"
+
+Under load it was the more common failure (5 of 240 runs in one batch, 3 of 240 in another). It
+is in `check.py`: the driver sets `CMD.USR` (the READY status is then readable) and pulls INT low
+in `post_setup_cb` just after. Traced: 48 ns later (median), 1.2 µs at most; a host `sel` landed
+in that window in 233 of 63,840 READY arms. That ordering is ESP-IDF's, on silicon too. The
+firmware guarantees INT goes low once the payload is armed, not before the status says so.
+`check.py` read INT the instant it saw READY; it now waits up to `INT_ASSERT_NS` (100 µs). A
+firmware that never pulls INT low still fails every read (checked with a mutant build: 6 of 6
+`INT not low while ready`).
+
+### Results (local)
+
+| | result |
+|---|---|
+| `build.sh`, series 0001–0052, fresh workspace | applies (`git am`) and builds |
+| espressif-qemu.yml's 24 qtest suites, with 0052 | all pass, 110 tests |
+| new qtest without the `slave_select` change | fails (`ok 1`) |
+| exi-slave, TRANS_DONE held 50 µs after `desel` (fault injected) | master's model: every read and write fails, all 12 with `seq N after N`, and 3 of the firmware-report checks (`15 FAILED`); with 0052: all pass |
+| exi-slave, `trans-done-delay-ns=50000` on the final binary | all pass, 3 runs of 3 (master's binary refuses the property) |
+| exi-slave, loaded, old `check.py` | master's model: 3 INT failures in 240 runs, no seq repeat; with 0052: 1 INT failure in 240 |
+| exi-slave, loaded, new `check.py`, both at once | master's model 0 failures in 320 runs; with 0052 0 in 320 |
+| exi-slave, final binary, idle | 30 of 30 pass |
+
+The natural race was rare throughout (3 seq repeats seen in about 1,000 loaded runs before the
+machine restarted, none in about 800 after), so the loaded comparisons don't show the seq fix
+by themselves. The deterministic qtest and the fault injection do.
+
+### Not verified
+
+- CI for this branch.
+- That `-icount` timer timing is the only way a slave can see a late TRANS_DONE; the
+  `slave_select` change covers any cause.
+
 ## 2026-12-24 — ASan/UBSan run of the QEMU model tests; patch 0051
 
 The model code changed in 0047 (EXI host and GP-SPI persistent chip select) and 0050 (the
