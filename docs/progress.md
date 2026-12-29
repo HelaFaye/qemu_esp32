@@ -1,3 +1,19 @@
+## 2026-12-28 — patch 0052: the ICM-45686's output rates follow its config registers
+
+- **Why:** SlimeVR-Tracker-ESP is adding a build option for a 102.4 Hz gyro (half the
+  frames per sensor, for trackers carrying many). The model always made frames at
+  204.8 Hz with accel in every second one, so the option could not be measured here.
+- **0052:** `GYRO_CONFIG0` and `ACCEL_CONFIG0` ODR codes 3-12 set each rate (6553.6 Hz >>
+  (code - 3)); frames come at the faster rate, the slower sensor marked absent (header
+  bit clear, -32768) between its samples. Other codes, including 0 after reset, keep
+  204.8/102.4: SlimeVR's default codes (0x8, 0x9) give the same frames as before.
+- **Verified:** the 52 patches apply to BASE `7411393` (`git am`), and the tree equals
+  the one built. `esp32s3-i2c-devices-test` 11/11 (new `imu_odr`: 102.4/102.4,
+  204.8/51.2, 51.2/102.4; `imu` unchanged), `esp32s3-i2spi-test` 8/8. Other suites and
+  the sanitizer run not repeated.
+- **Not modelled:** the chip's own rate limits per power mode, and the timestamp field
+  stays approximate.
+
 ## 2026-12-24 — meshcore-bare's intermittent abort: ESP-IDF's UART HCI transport takes one packet
 
 Run [51494947981](https://github.com/HelaFaye/qemu_esp32/actions/runs/51494947981)
