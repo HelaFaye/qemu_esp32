@@ -1,3 +1,31 @@
+## 2026-12-29 — EM-1: firmware under stress from KiCad (kicad/stressrun.py, plugin)
+
+`kicad/stressrun.py` boots an image on a board read from a KiCad design, adds a stress
+profile's noise (bus noise, pin glitches, or per-net rates from `noiserate.py`), watches
+the serial log and gives a verdict with reasons. A panic, an abort, an assert and a
+watchdog trigger are always checked; device names are kiboard's ids (reference
+designators), and an unknown one is refused before booting. The KiCad action plugin
+(`kicad/plugin/qemu_esp32_stress/`) runs it from the PCB editor in a separate Python and
+shows the verdict, noise, counters, kiboard's report and the serial log's tail. It keeps
+per-board settings (`python`, `env` for QEMU_XTENSA/QEMU_BIOS) beside the board. This
+completes EM-1's plan items; screens are the next step.
+
+### Verification (local, QEMU built from this repo's patch series)
+
+- `kicad/test_stressrun.py` and `kicad/test_stress_plugin.py`: 17 tests, including a real
+  QEMU run of the fixture board (`carrier-touch.kicad_pcb`, blank image) with bus noise on
+  its XPT2046 (`u2`), and a failing expectation. The plugin registers one action with
+  stand-in `pcbnew` and `wx` modules, and none without them.
+- Command line: a 3 s run with noise on `u2` and `j2` and glitches on GPIO0 passed
+  (glitch counter 3); a profile naming a missing device was refused with the board's list.
+- `python3 -m pytest -q kicad/`: 58 passed, 1 skipped.
+
+### Not verified
+
+The plugin's dialogs have not been run inside a real KiCad (no KiCad here). It uses the
+SWIG `pcbnew.ActionPlugin` interface, which KiCad is moving away from in favour of its IPC
+API.
+
 ## 2026-12-29 — EM-1: coupled-noise margins and bus-noise rates from a solve (kicad/noiserate.py)
 
 `kicad/noiserate.py` turns an `emsim.py --out` result into, per victim net and aggressor,
