@@ -25,6 +25,7 @@ stack against it (BlueCubeMod was the first; meshcore-bare-esp32s3, gbagate and 
 | | what it is |
 |---|---|
 | `esp_qemu_hci/` | ESP-IDF component: Bluedroid (host-only) over HCI H4 on a UART |
+| `nimble_hci_uart_lock/` | ESP-IDF component: one sender at a time into NimBLE's UART HCI transport, and `check.py` for the linked ELF |
 | `vbt/link.py` | The modeled radio link (`LinkModel`, `ModeledLink`) |
 | `vbt/controller.py` | The virtual controller with a chip profile (`ChipController`) |
 | `vbt/world.py` | A world: the link, controllers for firmware in QEMU and for virtual peers |
@@ -37,8 +38,15 @@ stack against it (BlueCubeMod was the first; meshcore-bare-esp32s3, gbagate and 
    - Bluedroid: `CONFIG_BT_CONTROLLER_DISABLED=y`, add this folder's `esp_qemu_hci` to
      `EXTRA_COMPONENT_DIRS`, and call `esp_qemu_hci_init()` before `esp_bluedroid_init()`
      (in place of `esp_bt_controller_init()` / `_enable()`).
-   - NimBLE (BLE; the ESP32-S3, C3, C6): no code. `CONFIG_BT_CONTROLLER_DISABLED=y`,
-     `CONFIG_BT_NIMBLE_TRANSPORT_UART=y` and the UART's port: NimBLE's own UART transport.
+   - NimBLE (BLE; the ESP32-S3, C3, C6): `CONFIG_BT_CONTROLLER_DISABLED=y`,
+     `CONFIG_BT_NIMBLE_TRANSPORT_UART=y` and the UART's port: NimBLE's own UART transport,
+     plus `nimble_hci_uart_lock` in the project's components (no code). That transport
+     (`nimble/transport/uart_ll/src/hci_uart.c`) holds one outbound packet, and NimBLE
+     sends ACL data and HCI commands under different locks: an application task's
+     notification meeting a host command (pairing's, say) aborts at `hci_uart.c:208`. The
+     component serializes the two submission functions; `check.py FIRMWARE.elf` confirms
+     it is linked. Seen in ESP-IDF v5.4.1 and still in esp-nimble `nimble-1.10.0-idf`
+     (2026-12-24); it is not in the S3's own-controller (VHCI) path a released image uses.
 2. Run QEMU with that UART on a socket: QEMU connects the chip's UARTs to its `-serial`
    options in order (`-serial file:console.log -serial tcp:...:LINK -serial tcp:...:HCI,server=on,wait=off`).
 3. On the PC: `World().attach_hci("tcp-client:127.0.0.1:HCI", address=...)`, then peers on
