@@ -9,7 +9,8 @@ Every session uses the EXI host's sel/clk/desel (patch 0047), one chip select ac
 status and the payload. Every third read first declines a ready payload (deselects after the
 8 status bytes) and polls again. Checks every payload byte against the firmware's pattern,
 the status bytes and sequence numbers, the number of polls (READY_AFTER_POLLS), INT low while
-the payload is ready, and the firmware's own reports. Then writes: a request session, then
+the payload is ready (within INT_ASSERT_NS of the status saying so), and the firmware's own
+reports. Then writes: a request session, then
 the payload clocked in the session whose status says receiving (state 3). Every third write
 corrupts one byte and must be reported mismatched (status byte 4 = 2, else 1); every third
 first declines the payload (deselects after 8 bytes) and must find it armed again. Prints each read's turnaround: from the
@@ -79,6 +80,9 @@ def pattern(lba, n):
 
 
 READY_AFTER_POLLS = 3                   # main.c
+# INT goes low in the driver's post_setup_cb, just after it arms the payload (CMD.USR): a
+# status that says ready can come first. Measured on the emulator: 48 ns, at most 1.2 us
+INT_ASSERT_NS = 100_000
 STATE_IDLE, STATE_PREPARING, STATE_READY, STATE_RECEIVING = 0, 1, 2, 3
 WRITE_MATCHED, WRITE_MISMATCHED = 1, 2
 
@@ -149,7 +153,7 @@ def main():
                 if st[3] == STATE_READY:
                     if t_ready is None:
                         t_ready = t
-                    int_low = h.level() == 0
+                    int_low, _ = h.waitint(0, INT_ASSERT_NS)
                     if decline and not declined:
                         h.desel()           # decline: the slave must arm the payload again
                         declined = True

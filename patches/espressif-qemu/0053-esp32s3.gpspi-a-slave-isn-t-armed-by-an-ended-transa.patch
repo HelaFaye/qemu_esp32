@@ -1,0 +1,273 @@
+From d09d102fb9c48d1ba1670cd0160fe57f3818aa3b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 28 Dec 2026 19:31:28 +0000
+Subject: [PATCH] esp32s3.gpspi: a slave isn't armed by an ended transaction;
+ TRANS_DONE before the EXI host's answer
+
+Under -icount the vCPU runs guest code while the main loop handles
+chardev input, so an esp32s3.exi-host command can't count on one
+virtual timer having run before another:
+
+- "desel" timed its answer from the command's own clock reading
+  (now + 2), while esp32s3_gpspi_slave_deselect() read the clock again
+  and timed TRANS_DONE from that (now' + 1). When the vCPU ran in
+  between, TRANS_DONE came after the answer. Traced under load: 4 times
+  in 245,664 desels, by up to 615 ns.
+- A TRANS_DONE that was due could still be pending when the host's next
+  command arrived. Traced in both failing runs: still pending 2.4 us
+  later.
+
+Either way the host, told CS was high and TRANS_DONE done, selected
+again and found CMD.USR still set: the slave served the transaction that
+had just ended a second time. exi-slave (firmware/exi-slave/check.py)
+then saw a status sequence number repeat ("seq 11 after 11", in run
+52360926006), and the firmware saw one transaction for two of the
+host's sessions (the host counted one poll more).
+
+- esp32s3_gpspi_slave_select() first completes a TRANS_DONE still due:
+  CS falls again only after it rose, so a slave is never armed by a
+  transaction that ended.
+- esp32s3_gpspi_slave_deselect() takes TRANS_DONE's absolute time, and
+  esp32s3_gpspi_slave_transfer() the master's now: the EXI host orders
+  its answers against TRANS_DONE from one reading (desel: now + 1, then
+  the answer at now + 2; xfer: now + n*8/hz, then the answer 1 ns later).
+
+The race itself needs -icount's two threads, which qtest doesn't have,
+so the qtest holds TRANS_DONE back instead: esp32s3.gpspi gets
+trans-done-delay-ns (default 0, a test knob), and
+/esp32s3/exi-host/session-late-trans-done checks that a sel after desel,
+with TRANS_DONE still due, finds the slave unarmed (ok 0), the ended
+transaction completed (TRANS_DONE, DATA_BITLEN 64) and 0xFF clocked
+back, never the ended transaction's data. It fails without the
+slave_select change ("ok 1"). All 24 suites of espressif-qemu.yml pass
+(110 tests).
+---
+ hw/ssi/esp32s3_exi_host.c           |  7 +++--
+ hw/ssi/esp32s3_gpspi.c              | 18 +++++++++---
+ include/hw/ssi/esp32s3_gpspi.h      | 22 +++++++++-----
+ tests/qtest/esp32s3-exi-host-test.c | 45 +++++++++++++++++++++++++++--
+ 4 files changed, 75 insertions(+), 17 deletions(-)
+
+diff --git a/hw/ssi/esp32s3_exi_host.c b/hw/ssi/esp32s3_exi_host.c
+index 43d06fd..4c90f28 100644
+--- a/hw/ssi/esp32s3_exi_host.c
++++ b/hw/ssi/esp32s3_exi_host.c
+@@ -197,7 +197,7 @@ static void command(ESP32S3ExiHostState *s, char *line)
+             return;
+         }
+         s->miso = g_malloc(s->n);
+-        s->armed = esp32s3_gpspi_slave_transfer(s->gpspi, mosi, s->miso, s->n, a);
++        s->armed = esp32s3_gpspi_slave_transfer(s->gpspi, mosi, s->miso, s->n, a, now);
+         s->busy = XFER;
+         /* CS high again after the last bit; the slave's TRANS_DONE is due then too */
+         uint64_t ns = muldiv64((uint64_t)s->n * 8, NANOSECONDS_PER_SECOND, a);
+@@ -232,8 +232,9 @@ static void command(ESP32S3ExiHostState *s, char *line)
+             return;
+         }
+         s->selected = false;
+-        /* TRANS_DONE 1 ns after CS high; answer once it has happened */
+-        s->desel_bits = esp32s3_gpspi_slave_deselect(s->gpspi, 1);
++        /* TRANS_DONE 1 ns after CS high; answer once it has happened. Both from this
++         * command's now: under -icount virtual time runs on during the command */
++        s->desel_bits = esp32s3_gpspi_slave_deselect(s->gpspi, now + 1);
+         s->busy = DESEL;
+         timer_mod(s->timer, now + 2);
+     } else if (!strcmp(w[0], "wait") && w[1] && !qemu_strtou64(w[1], NULL, 10, &a)) {
+diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
+index a2877a1..37cbc90 100644
+--- a/hw/ssi/esp32s3_gpspi.c
++++ b/hw/ssi/esp32s3_gpspi.c
+@@ -460,6 +460,11 @@ static uint64_t esp32s3_gpspi_read(void *opaque, hwaddr addr, unsigned int size)
+ 
+ bool esp32s3_gpspi_slave_select(ESP32S3GPSPIState *s)
+ {
++    if (timer_pending(s->done_timer)) {
++        /* The last CS high's TRANS_DONE, still due: it happened before this CS low */
++        timer_del(s->done_timer);
++        transaction_done(s);
++    }
+     s->sess_open = true;
+     s->sess_pos = 0;
+     s->sess_tx_len = 0;
+@@ -510,7 +515,7 @@ void esp32s3_gpspi_slave_clock(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_
+     }
+ }
+ 
+-uint32_t esp32s3_gpspi_slave_deselect(ESP32S3GPSPIState *s, int64_t delay_ns)
++uint32_t esp32s3_gpspi_slave_deselect(ESP32S3GPSPIState *s, int64_t done_at)
+ {
+     const bool armed = s->sess_open && s->sess_armed;
+     const uint32_t n = MIN(s->sess_pos, ESP32S3_GPSPI_SESSION_MAX);
+@@ -530,12 +535,12 @@ uint32_t esp32s3_gpspi_slave_deselect(ESP32S3GPSPIState *s, int64_t delay_ns)
+     }
+     /* CS high: TRANS_DONE, with the bits clocked */
+     s->slave_bits = MIN((uint64_t)n * 8, SLAVE1_DATA_BITLEN + 1);
+-    timer_mod(s->done_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MAX(delay_ns, 1));
++    timer_mod(s->done_timer, done_at + s->done_delay_ns);
+     return s->slave_bits;
+ }
+ 
+ bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
+-                                  uint32_t n, uint64_t hz)
++                                  uint32_t n, uint64_t hz, int64_t now)
+ {
+     if (n == 0) {
+         memset(miso, 0xFF, n);
+@@ -544,7 +549,8 @@ bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uin
+     bool armed = esp32s3_gpspi_slave_select(s);
+     esp32s3_gpspi_slave_clock(s, mosi, miso, n);
+     /* CS goes high once the last bit is in: then TRANS_DONE */
+-    esp32s3_gpspi_slave_deselect(s, muldiv64((uint64_t)n * 8, NANOSECONDS_PER_SECOND, MAX(hz, 1)));
++    esp32s3_gpspi_slave_deselect(s, now + MAX(muldiv64((uint64_t)n * 8, NANOSECONDS_PER_SECOND,
++                                                       MAX(hz, 1)), 1));
+     return armed;
+ }
+ 
+@@ -677,6 +683,10 @@ static void esp32s3_gpspi_init(Object *obj)
+ 
+ static Property esp32s3_gpspi_properties[] = {
+     DEFINE_PROP_UINT32("port", ESP32S3GPSPIState, port, 2),
++    /* For tests: a slave's TRANS_DONE this much later than its master asked, as a timer run
++     * late under -icount leaves it (esp32s3_gpspi_slave_select must still not be armed by
++     * the ended transaction). 0, the default, changes nothing. */
++    DEFINE_PROP_UINT64("trans-done-delay-ns", ESP32S3GPSPIState, done_delay_ns, 0),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
+index 444b110..d29af6e 100644
+--- a/include/hw/ssi/esp32s3_gpspi.h
++++ b/include/hw/ssi/esp32s3_gpspi.h
+@@ -40,6 +40,7 @@ struct ESP32S3GPSPIState {
+     ESPGdmaState *gdma;
+ 
+     uint32_t port;                      /* 2 or 3 */
++    uint64_t done_delay_ns;             /* trans-done-delay-ns: a test's late TRANS_DONE */
+ 
+     uint32_t cmd, addr, ctrl, clock, user, user1, user2, ms_dlen, misc;
+     uint32_t din_mode, din_num, dout_mode;
+@@ -67,12 +68,13 @@ struct ESP32S3GPSPIState {
+ 
+ /*
+  * Slave mode: a master outside the chip runs one CS-framed, full-duplex transfer of n bytes
+- * at hz. mosi is what it sends; miso gets what the slave sends back. TRANS_DONE follows when
+- * the last bit would be in (n * 8 / hz from now). Returns false, with miso all 0xFF, when the
+- * controller isn't an armed slave (SLAVE_MODE and CMD.USR).
++ * at hz, starting at now (the master's own reading of QEMU_CLOCK_VIRTUAL). mosi is what it
++ * sends; miso gets what the slave sends back. TRANS_DONE follows when the last bit would be
++ * in (now + n * 8 / hz). Returns false, with miso all 0xFF, when the controller isn't an
++ * armed slave (SLAVE_MODE and CMD.USR).
+  */
+ bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
+-                                  uint32_t n, uint64_t hz);
++                                  uint32_t n, uint64_t hz, int64_t now);
+ 
+ /*
+  * Slave mode, one CS-framed transaction clocked in pieces, as a master that decides what to
+@@ -80,10 +82,16 @@ bool esp32s3_gpspi_slave_transfer(ESP32S3GPSPIState *s, const uint8_t *mosi, uin
+  * slave_select (CS low) takes the armed TX data once and returns whether the controller is
+  * an armed slave; slave_clock moves n bytes each way (0xFF out if not armed or past the TX
+  * data); slave_deselect (CS high) delivers the received bytes to the RX DMA or W0-W15 and
+- * raises TRANS_DONE delay_ns later, with SLAVE1.DATA_BITLEN from the bits clocked; it returns
+- * those bits. slave_transfer is select, one clock and deselect after n * 8 / hz.
++ * raises TRANS_DONE at done_at (virtual ns), with SLAVE1.DATA_BITLEN from the bits clocked;
++ * it returns those bits. slave_transfer is select, one clock and deselect after n * 8 / hz.
++ *
++ * done_at is absolute so the master can order its own events against TRANS_DONE from one
++ * clock reading: under -icount the vCPU runs on while a device handles chardev input, so two
++ * readings in one handler can differ, and an answer timed from the first could come before a
++ * TRANS_DONE timed from the second. slave_select first completes a TRANS_DONE still due: CS
++ * falls again only after it rose, so the slave is never armed by a transaction that ended.
+  */
+ bool esp32s3_gpspi_slave_select(ESP32S3GPSPIState *s);
+ void esp32s3_gpspi_slave_clock(ESP32S3GPSPIState *s, const uint8_t *mosi, uint8_t *miso,
+                                uint32_t n);
+-uint32_t esp32s3_gpspi_slave_deselect(ESP32S3GPSPIState *s, int64_t delay_ns);
++uint32_t esp32s3_gpspi_slave_deselect(ESP32S3GPSPIState *s, int64_t done_at);
+diff --git a/tests/qtest/esp32s3-exi-host-test.c b/tests/qtest/esp32s3-exi-host-test.c
+index 611e88a..c2db37e 100644
+--- a/tests/qtest/esp32s3-exi-host-test.c
++++ b/tests/qtest/esp32s3-exi-host-test.c
+@@ -57,7 +57,7 @@ typedef struct {
+     char *path;
+ } Host;
+ 
+-static Host start(void)
++static Host start_with(const char *extra)
+ {
+     Host h;
+     int fd = g_file_open_tmp("esp32s3-exi-XXXXXX.sock", &h.path, NULL);
+@@ -66,8 +66,8 @@ static Host start(void)
+     unlink(h.path);
+     h.qts = qtest_initf("-machine esp32s3 "
+                         "-chardev socket,id=exi,path=%s,server=on,wait=off "
+-                        "-device esp32s3.exi-host,chardev=exi,spi=2,int-pin=%d",
+-                        h.path, INT_PIN);
++                        "-device esp32s3.exi-host,chardev=exi,spi=2,int-pin=%d %s",
++                        h.path, INT_PIN, extra);
+     h.fd = socket(AF_UNIX, SOCK_STREAM, 0);
+     struct sockaddr_un a = { .sun_family = AF_UNIX };
+     g_strlcpy(a.sun_path, h.path, sizeof(a.sun_path));
+@@ -76,6 +76,11 @@ static Host start(void)
+     return h;
+ }
+ 
++static Host start(void)
++{
++    return start_with("");
++}
++
+ static void stop(Host *h)
+ {
+     close(h->fd);
+@@ -309,6 +314,39 @@ static void test_session_short(void)
+     stop(&h);
+ }
+ 
++/*
++ * A TRANS_DONE that hasn't run when the host selects again (under -icount a timer can run
++ * late: exi-slave's "seq N after N"). trans-done-delay-ns holds it back past desel's answer;
++ * the next sel must find the slave unarmed, the ended transaction completed, and never be
++ * served that transaction's data again.
++ */
++static void test_session_late_trans_done(void)
++{
++    Host h = start_with("-global driver=esp32s3.gpspi,property=trans-done-delay-ns,value=1000000000");
++    QTestState *qts = h.qts;
++    slave_setup(qts);
++    dma_arm_pattern(qts);
++    g_autofree char *s0 = ask(&h, "sel");
++    g_assert(g_str_has_prefix(s0, "ok 1 t="));
++    g_autofree char *c = ask(&h, "clk 27000000 1000000000400000");
++    g_assert(g_str_has_prefix(c, "ok c0c1c2c3c4c5c6c7 t="));
++    g_autofree char *d = ask(&h, "desel");
++    g_assert(g_str_has_prefix(d, "ok 64 t="));
++    /* TRANS_DONE still due: the transaction hasn't ended for the CPU yet */
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, CMD_USR);
++    g_autofree char *s1 = ask(&h, "sel");
++    g_assert(g_str_has_prefix(s1, "ok 0 t="));
++    g_assert_cmphex(qtest_readl(qts, SPI_INT_RAW) & TRANS_DONE, ==, TRANS_DONE);
++    g_assert_cmphex(qtest_readl(qts, SPI_CMD) & CMD_USR, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, SPI_SLAVE1) & 0x3FFFF, ==, 64);
++    g_autofree char *c1 = ask(&h, "clk 27000000 00000000");
++    g_assert(g_str_has_prefix(c1, "ok ffffffff t="));
++    g_autofree char *d1 = ask(&h, "desel");
++    g_assert(g_str_has_prefix(d1, "ok 0 t="));
++    stop(&h);
++}
++
+ /* An unarmed slave: 0xFF back, nothing delivered, no TRANS_DONE; misuse is refused */
+ static void test_session_unarmed_and_errors(void)
+ {
+@@ -547,6 +585,7 @@ int main(int argc, char **argv)
+     qtest_add_func("/esp32s3/exi-host/wait-and-int", test_wait_and_int);
+     qtest_add_func("/esp32s3/exi-host/session", test_session);
+     qtest_add_func("/esp32s3/exi-host/session-short", test_session_short);
++    qtest_add_func("/esp32s3/exi-host/session-late-trans-done", test_session_late_trans_done);
+     qtest_add_func("/esp32s3/exi-host/session-unarmed-and-errors", test_session_unarmed_and_errors);
+     return g_test_run();
+ }
+-- 
+2.43.0
+
