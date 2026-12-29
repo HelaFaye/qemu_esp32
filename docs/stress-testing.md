@@ -135,6 +135,21 @@ A board can be written by hand in `firmware/boards.py`, or read from the design:
 - **A KiCad plugin.** An action plugin in the PCB editor that exports the board, starts
   the emulation with a chosen firmware image and stress profile, and shows the results
   (serial output, screens, failures) without leaving KiCad.
+- **Wiring off the board (planned).** Fan and sensor cables as wires over the board in
+  openEMS: a harness's lengths, routing and shielding, and the edges it carries (a 25 kHz
+  PWM's energy is in its switching edges, tens to hundreds of MHz by rise time; the carrier
+  itself is a circuit question, too slow for FDTD). Out: coupling into the board's nets
+  and the antenna, as rates for the EMI model (2). First user: the MI50 fan hub's harness.
+- **The antenna among solids (planned).** A board's antenna with what surrounds it: an
+  enclosure or a GPU shroud from FreeCAD, read as STL through CSXCAD's `PolyhedronReader`,
+  conductor or dielectric by material. Out: the shift in return loss and radiated power
+  against free space, as the node's `antenna_dbi` in `radio/environment.py` (1). Without
+  the module's own antenna geometry it uses the vendor's reference design, and says so.
+
+The items above are scheduled in the cross-repository
+[FreeCAD and openEMS plan](https://claude.ai/artifact/NFMy12pJkrYT9z2k2mQDWd): rates from
+the routing and the KiCad plugin (EM-1), wiring off the board (EM-2), the antenna among
+solids (EM-3). Their results are derived values for that geometry, not measurements.
 
 ## Status
 
@@ -144,4 +159,4 @@ A board can be written by hand in `firmware/boards.py`, or read from the design:
 | Bus and pin errors | Bit flips (SPI, I2C), lost ACKs, pin glitches | Stuck lines, UART errors, SD CRC errors, noise tied to events |
 | Supply | Brown-out detector, power cuts, parts on their own supply | Flash power-down in a dip, cuts mid-program/erase, outputs of unpowered parts |
 | Glitches | Skips, register and memory faults at an instruction; campaigns | Faults by time and probability, multiple faults |
-| KiCad | Boards from a `.kicad_pcb` or netlist; nets solved in openEMS (`kicad/emsim.py`) into pin delay and capacitance | Error rates from the routing and the solved coupling; a KiCad action plugin |
+| KiCad | Boards from a `.kicad_pcb` or netlist; nets solved in openEMS (`kicad/emsim.py`) into pin delay and capacitance | Error rates from the routing and the solved coupling; a KiCad action plugin; cable coupling and the antenna among FreeCAD solids in openEMS |
