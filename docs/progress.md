@@ -1,3 +1,28 @@
+## 2026-12-29 — EM-1: coupled-noise margins and bus-noise rates from a solve (kicad/noiserate.py)
+
+`kicad/noiserate.py` turns an `emsim.py --out` result into, per victim net and aggressor,
+the voltage a raised-cosine edge (given swing and 10-90 % rise) couples into each end,
+against the receiver's datasheet noise margin; then, only from given inputs (aggressor
+edge rate, receiver sampling window), a Poisson bit-error rate and the `boards.bus_noise()`
+call. Owner choice: margin first, then an explicit rate. Plain Python, so the host-tool CI
+runs it without numpy or openEMS.
+
+### Verification (local)
+
+- `kicad/test_noiserate.py`, 13 tests: a differentiating coupling S = j 2 pi f tau peaks at
+  tau x the edge's slope within 0.1 % (1, 2 and 5 ns rises, and at the 8 / fmax band
+  limit, where the guard refuses anything faster); a delay shifts the peak by exactly that
+  delay; an irregular grid interpolates; the margin, rate, combination and command line.
+- Three single-line mutants (transform sign, edge spectrum dropped, window left out of the
+  rate) each fail the suite.
+- `python3 -m pytest -q kicad/`: 40 passed, 2 skipped.
+
+### Not verified
+
+No real board has been solved here (no openEMS in this container). The solve's 50 ohm
+ports and one-ended drive make the coupled voltage approximate for real CMOS drivers and
+inputs; this is stated in every result. A KiCad action plugin, the rest of EM-1, is next.
+
 ## 2026-12-28 — exi-slave's intermittent "seq N after N": TRANS_DONE run late under -icount (patch 0053)
 
 `exi-slave (v5.5.6)` failed once in Firmware in QEMU run
