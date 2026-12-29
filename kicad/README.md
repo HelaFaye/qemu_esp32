@@ -163,4 +163,56 @@ differentiator S = j 2 pi f tau peaks at tau x the edge's slope within 0.1 %, at
 limit too; a delay shifts the peak by exactly that delay; an irregular grid is
 interpolated; and the margin, rate and command line.
 
-Next (docs/stress-testing.md, 5): a KiCad action plugin.
+## Firmware under stress, from KiCad (stressrun.py and the plugin)
+
+`stressrun.py` boots a firmware image on a board read from the design, adds a stress
+profile's noise, watches the serial log and gives a verdict with its reasons:
+
+```sh
+kicad/stressrun.py board.kicad_pcb flash.bin profile.json --json result.json
+```
+
+```json
+{"duration_s": 20,
+ "expect": ["app_main started"],
+ "fail": ["SD error"],
+ "no_reboot": true,
+ "bus_noise": [{"devices": ["u2"], "ber": 1e-6, "nack": 0, "burst": 1}],
+ "pin_glitch": [{"pin": 3, "rate": 5, "width_us": 1}],
+ "noiserate": {"file": "rates.json", "devices": {"SP2_MISO": "sd"}}}
+```
+
+- **Fails** if a `fail` pattern appears in the serial log (a panic, an abort, an assert and
+  a watchdog trigger are always checked), if an `expect` line never appears, or if QEMU
+  ends early (with `no_reboot`, a reset ends it).
+- **Noise.** Device names are the ids kiboard gives the board's parts, usually their
+  reference designators (`u2`, `j1`); an unknown one is refused before booting, with the
+  board's list. `noiserate` takes each victim net's ber and nack from a
+  `noiserate.py --json` result. The result lists the devices, the noise applied and the
+  injected-error counters.
+- The verdict is about that emulated run only, not a measurement of the board.
+
+**The KiCad plugin** (`kicad/plugin/qemu_esp32_stress/`) puts this in the PCB editor:
+Tools > External Plugins > qemu_esp32: run firmware under stress (also a toolbar button).
+
+- **What it does.** It asks for the image and the profile, runs `stressrun.py` on the
+  saved board file in a separate Python (KiCad's own needs none of this repository's
+  dependencies), and shows the verdict, noise, counters, kiboard's report and the serial
+  log's tail.
+- **Settings.** The last choices are kept beside the board in
+  `<board>.kicad_pcb.qemu-stress.json`. Its `python` picks the interpreter, and its `env`
+  adds variables such as `QEMU_XTENSA` and `QEMU_BIOS`, which a desktop-launched KiCad
+  usually lacks.
+- **Install.** Link the directory into KiCad's plugin folder, for example
+  `ln -s "$PWD/kicad/plugin/qemu_esp32_stress" ~/.local/share/kicad/<version>/scripting/plugins/`,
+  then Tools > External Plugins > Refresh Plugins. If the checkout is elsewhere, set
+  `QEMU_ESP32_ROOT`.
+- **Interface.** It uses KiCad's SWIG `pcbnew.ActionPlugin` interface. KiCad is moving
+  plugins to its IPC API, so a later KiCad may need a port; the logic in `core.py` has no
+  KiCad dependency.
+
+Tests: `test_stressrun.py` (profiles, noise from noiserate, unknown devices, the verdict,
+and a real run of the fixture board in QEMU, skipped without it) and
+`test_stress_plugin.py` (core.py, and that the action registers inside KiCad, with
+stand-in pcbnew and wx modules). The plugin's dialogs have not been run in a real KiCad
+here. Screens (a display's framebuffer) are not shown yet.

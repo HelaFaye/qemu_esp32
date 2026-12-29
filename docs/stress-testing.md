@@ -135,9 +135,11 @@ A board can be written by hand in `firmware/boards.py`, or read from the design:
   between two pads gives S-parameters, each net as a line (Z0, one-way delay) and the
   coupling between them; `--board-json` hands the delay and the line's capacitance to
   `la/pinsim.py` (`delay_s`, `c_trace`). Derived values for that geometry, not measurements.
-- **A KiCad plugin.** An action plugin in the PCB editor that exports the board, starts
-  the emulation with a chosen firmware image and stress profile, and shows the results
-  (serial output, screens, failures) without leaving KiCad.
+- **A KiCad plugin (exists: `kicad/plugin/qemu_esp32_stress/`, `kicad/stressrun.py`).** An
+  action plugin in the PCB editor that runs the emulation on the saved board with a chosen
+  firmware image and stress profile (bus noise, pin glitches, or rates from
+  `noiserate.py`), and shows the verdict, failures and serial output without leaving
+  KiCad. Next: screens.
 - **Wiring off the board (planned).** Fan and sensor cables as wires over the board in
   openEMS: a harness's lengths, routing and shielding, and the edges it carries (a 25 kHz
   PWM's energy is in its switching edges, tens to hundreds of MHz by rise time; the carrier
@@ -162,4 +164,4 @@ solids (EM-3). Their results are derived values for that geometry, not measureme
 | Bus and pin errors | Bit flips (SPI, I2C), lost ACKs, pin glitches | Stuck lines, UART errors, SD CRC errors, noise tied to events |
 | Supply | Brown-out detector, power cuts, parts on their own supply | Flash power-down in a dip, cuts mid-program/erase, outputs of unpowered parts |
 | Glitches | Skips, register and memory faults at an instruction; campaigns | Faults by time and probability, multiple faults |
-| KiCad | Boards from a `.kicad_pcb` or netlist; nets solved in openEMS (`kicad/emsim.py`) into pin delay and capacitance, and into coupled-noise margins and bus-noise rates (`kicad/noiserate.py`) | A KiCad action plugin; cable coupling and the antenna among FreeCAD solids in openEMS |
+| KiCad | Boards from a `.kicad_pcb` or netlist; nets solved in openEMS (`kicad/emsim.py`) into pin delay and capacitance, and into coupled-noise margins and bus-noise rates (`kicad/noiserate.py`); a KiCad action plugin that runs firmware under a stress profile (`kicad/stressrun.py`) | Screens in the plugin; cable coupling and the antenna among FreeCAD solids in openEMS |
