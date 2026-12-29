@@ -1,0 +1,242 @@
+From 6e5af0cd88c50288b9b3db237504d2c026de845c Mon Sep 17 00:00:00 2001
+From: HelaFaye <hela@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:26:37 +0000
+Subject: [PATCH] icm45686: output rates follow GYRO_CONFIG0 and ACCEL_CONFIG0
+
+The model produced frames at 204.8 Hz with accel in every second one,
+whatever the driver set. Now the ODR codes 3 to 12 set each sensor's
+rate on the 32.768 kHz clock (6553.6 Hz >> (code - 3): 0x8 204.8 Hz,
+0x9 102.4, 0xA 51.2); frames come at the faster rate, and the slower
+sensor's header bit is clear (reading -32768) in the frames between its
+samples. Any other code, 0 after reset among them, keeps the old rates,
+so a driver that sets SlimeVR's codes (gyro 0x8, accel 0x9) sees the
+same frames as before.
+
+Test: esp32s3-i2c-devices-test imu_odr (102.4/102.4, 204.8/51.2,
+51.2/102.4); imu and esp32s3-i2spi-test unchanged and passing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Sb26stwPJiCMHhrBWZ2D9q
+---
+ hw/misc/icm45686.c                     | 67 ++++++++++++++++++++------
+ tests/qtest/esp32s3-i2c-devices-test.c | 62 ++++++++++++++++++++++++
+ 2 files changed, 114 insertions(+), 15 deletions(-)
+
+diff --git a/hw/misc/icm45686.c b/hw/misc/icm45686.c
+index 2c00ba0..349c351 100644
+--- a/hw/misc/icm45686.c
++++ b/hw/misc/icm45686.c
+@@ -5,11 +5,15 @@
+  * a soft reset (DEVICE_CONFIG 0x7F), PWR_MGMT0, ACCEL_CONFIG0 and GYRO_CONFIG0 (kept),
+  * FIFO_CONFIG0 and FIFO_CONFIG3, and the FIFO: FIFO_COUNT (0x12, little-endian, in
+  * frames) and FIFO_DATA (0x14, read in bursts; the register pointer stays on it). With
+- * the FIFO and both sensors on, frames come at 204.8 Hz in the 20-byte high-resolution
+- * format: a header (accel 0x40, gyro 0x20, 20-bit 0x10, timestamp 0x08), accel and gyro
+- * (16 bits each, little-endian), temperature, a timestamp, and the 20-bit values' low
+- * nibbles (gyro low, accel high). Accel is new in every second frame (102.4 Hz); in the
+- * others its header bit is clear and it reads -32768. Full scale: +-32 g (16384 LSB/g at
++ * the FIFO and both sensors on, frames come at the faster of the two output rates in the
++ * 20-byte high-resolution format: a header (accel 0x40, gyro 0x20, 20-bit 0x10,
++ * timestamp 0x08), accel and gyro (16 bits each, little-endian), temperature, a
++ * timestamp, and the 20-bit values' low nibbles (gyro low, accel high). The rates follow
++ * the ODR codes in GYRO_CONFIG0 and ACCEL_CONFIG0 (bits 3:0) on the 32.768 kHz clock:
++ * 6553.6 Hz >> (code - 3), so 0x8 is 204.8 Hz, 0x9 102.4 and 0xA 51.2 (codes 3 to 12).
++ * Any other code, 0 after reset among them, keeps SlimeVR's rates: gyro 204.8 Hz, accel
++ * 102.4. A sensor slower than the frames is new only in some of them; in the others its
++ * header bit is clear and it reads -32768. Full scale: +-32 g (16384 LSB/g at
+  * 20 bits) and +-4000 dps (131.072 LSB/dps). In stream mode a full FIFO (8 KB) drops its
+  * oldest frame. The indirect registers (IREG_ADDR 0x7C, IREG_DATA 0x7E) are kept, and its
+  * I2C master (for an auxiliary magnetometer) reports every transaction done with nothing
+@@ -71,7 +75,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(ICM45686SPIState, ICM45686_SPI)
+ #define WHO_AM_I_VALUE      0xE9
+ #define FRAME_BYTES         20
+ #define FIFO_FRAMES         (8192 / FRAME_BYTES)
+-#define FRAME_NS            (1000000000.0 / 204.8)
++#define GYRO_DEFAULT_HZ     204.8
++#define ACCEL_DEFAULT_HZ    102.4
+ 
+ /* The I2C master's status (IPREG_TOP1 0x18 in bank 0xA2): done, no error */
+ #define IREG_I2CM_STATUS    0xA218
+@@ -168,6 +173,29 @@ static void put20(uint8_t *hi, uint8_t *nib, bool high_nibble, double v)
+     *nib = high_nibble ? (*nib & 0x0F) | (x & 0xF) << 4 : (*nib & 0xF0) | (x & 0xF);
+ }
+ 
++/* An ODR code's rate on the 32.768 kHz clock; outside codes 3 to 12, the default */
++static double odr_hz(uint8_t config, double fallback)
++{
++    unsigned code = config & 0x0F;
++    return code >= 3 && code <= 12 ? 6553.6 / (1u << (code - 3)) : fallback;
++}
++
++static double gyro_hz(ICM45686Core *s)
++{
++    return odr_hz(s->reg[REG_GYRO_CONFIG0], GYRO_DEFAULT_HZ);
++}
++
++static double accel_hz(ICM45686Core *s)
++{
++    return odr_hz(s->reg[REG_ACCEL_CONFIG0], ACCEL_DEFAULT_HZ);
++}
++
++/* Frames come at the faster rate */
++static double frame_ns(ICM45686Core *s)
++{
++    return 1e9 / MAX(gyro_hz(s), accel_hz(s));
++}
++
+ static void push_frame(ICM45686Core *s)
+ {
+     if (s->fifo_frames == FIFO_FRAMES) {             /* Stream mode: drop the oldest */
+@@ -176,9 +204,12 @@ static void push_frame(ICM45686Core *s)
+         s->fifo_byte = 0;
+     }
+     uint8_t *f = &s->fifo[((s->fifo_head + s->fifo_frames) % FIFO_FRAMES) * FRAME_BYTES];
+-    bool accel = (s->frame_count++ & 1) == 0;        /* 102.4 Hz of 204.8 */
++    double fast = MAX(gyro_hz(s), accel_hz(s));     /* The rates are powers of 2 apart */
++    uint64_t n = s->frame_count++;
++    bool accel = n % (uint64_t)lround(fast / accel_hz(s)) == 0;
++    bool gyro = n % (uint64_t)lround(fast / gyro_hz(s)) == 0;
+     memset(f, 0, FRAME_BYTES);
+-    f[0] = (accel ? 0x40 : 0) | 0x20 | 0x10 | 0x08;
++    f[0] = (accel ? 0x40 : 0) | (gyro ? 0x20 : 0) | 0x10 | 0x08;
+     const double up[3] = { 0, 0, 1 };
+     double a[3];
+     world_to_body(s->q, up, a);
+@@ -189,12 +220,18 @@ static void push_frame(ICM45686Core *s)
+             f[1 + 2 * i] = 0x00;
+             f[2 + 2 * i] = 0x80;                     /* -32768: no new sample */
+         }
+-        put20(&f[7 + 2 * i], &f[17 + i], false, s->gyro_mdps[i] / 1000.0 * GYRO_LSB_PER_DPS);
++        if (gyro) {
++            put20(&f[7 + 2 * i], &f[17 + i], false,
++                  s->gyro_mdps[i] / 1000.0 * GYRO_LSB_PER_DPS);
++        } else {
++            f[7 + 2 * i] = 0x00;
++            f[8 + 2 * i] = 0x80;                     /* -32768: no new sample */
++        }
+     }
+     int16_t t = (int16_t)lround((s->temperature_mc - 25000) * 128.0 / 1000.0);
+     f[13] = t & 0xFF;
+     f[14] = (uint16_t)t >> 8;
+-    uint16_t ts = (uint16_t)(s->frame_count * 5);   /* ~4.9 ms a frame, in ms-ish ticks */
++    uint16_t ts = (uint16_t)(s->frame_count * frame_ns(s) / 1e6);   /* ms-ish ticks */
+     f[15] = ts & 0xFF;
+     f[16] = ts >> 8;
+     s->fifo_frames++;
+@@ -212,21 +249,21 @@ static void catch_up(ICM45686Core *s)
+ {
+     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     if (!s->next_frame_ns) {
+-        s->next_frame_ns = now + FRAME_NS;
++        s->next_frame_ns = now + frame_ns(s);
+         return;
+     }
+     int guard = 0;
+     while (s->next_frame_ns <= now) {
+         if (++guard > FIFO_FRAMES * 4) {             /* Long idle: skip ahead */
+             integrate(s, (now - s->next_frame_ns) / 1e9);
+-            s->next_frame_ns = now + FRAME_NS;
++            s->next_frame_ns = now + frame_ns(s);
+             break;
+         }
+-        integrate(s, FRAME_NS / 1e9);
++        integrate(s, frame_ns(s) / 1e9);
+         if (streaming(s)) {
+             push_frame(s);
+         }
+-        s->next_frame_ns += FRAME_NS;
++        s->next_frame_ns += frame_ns(s);
+     }
+ }
+ 
+@@ -343,7 +380,7 @@ static void core_reset(ICM45686Core *s)
+ {
+     soft_reset(s);
+     /* Its clock runs from power-up: a FIFO fills from when it's enabled, read or not */
+-    s->next_frame_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FRAME_NS;
++    s->next_frame_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + frame_ns(s);
+     s->frame_count = 0;
+     s->q[0] = 1;
+     s->q[1] = s->q[2] = s->q[3] = 0;
+diff --git a/tests/qtest/esp32s3-i2c-devices-test.c b/tests/qtest/esp32s3-i2c-devices-test.c
+index b51ddb7..93a7856 100644
+--- a/tests/qtest/esp32s3-i2c-devices-test.c
++++ b/tests/qtest/esp32s3-i2c-devices-test.c
+@@ -481,6 +481,67 @@ static void test_imu(void)
+     qtest_quit(qts);
+ }
+ 
++/* The output rates follow GYRO_CONFIG0 and ACCEL_CONFIG0; frames come at the faster */
++static void test_imu_odr(void)
++{
++    QTestState *qts = board("-device icm45686,bus=i2c0,address=0x68,id=imu");
++    uint8_t r[20];
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x7F, 0x03 }, 2, NULL, 0));      /* Reset */
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x1C, 0x09 }, 2, NULL, 0));  /* Gyro 102.4 */
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x1B, 0x09 }, 2, NULL, 0)); /* Accel 102.4 */
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x1D, 0x5F }, 2, NULL, 0));      /* Stream */
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x21, 0x0F }, 2, NULL, 0));      /* FIFO on */
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x10, 0x0F }, 2, NULL, 0));  /* Sensors on */
++
++    /* 102.4 frames a second, each with both: about 10 in 100 ms */
++    qtest_clock_step(qts, 100 * 1000 * 1000);
++    unsigned n = imu_count(qts);
++    g_assert_cmpuint(n, >=, 9);
++    g_assert_cmpuint(n, <=, 12);
++    for (int i = 0; i < 4; i++) {
++        imu_frame(qts, r);
++        g_assert_cmphex(r[0] & 0x60, ==, 0x60);
++    }
++
++    /* Gyro 204.8, accel 51.2: about 20 frames in 100 ms, accel new in every fourth */
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x1C, 0x08 }, 2, NULL, 0));
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x1B, 0x0A }, 2, NULL, 0));
++    imu_flush(qts);
++    qtest_clock_step(qts, 100 * 1000 * 1000);
++    n = imu_count(qts);
++    g_assert_cmpuint(n, >=, 18);
++    g_assert_cmpuint(n, <=, 23);
++    unsigned accel = 0;
++    for (int i = 0; i < 16; i++) {
++        imu_frame(qts, r);
++        g_assert_cmphex(r[0] & 0x20, ==, 0x20);
++        if (r[0] & 0x40) {
++            accel++;
++        } else {
++            g_assert_cmpint(le16(r + 1), ==, -32768);                   /* No new sample */
++        }
++    }
++    g_assert_cmpuint(accel, ==, 4);
++
++    /* Accel faster than gyro: the gyro is the one missing from some frames */
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x1C, 0x0A }, 2, NULL, 0));
++    g_assert_true(i2c_xfer(qts, 0x68, (uint8_t[]){ 0x1B, 0x09 }, 2, NULL, 0));
++    imu_flush(qts);
++    qtest_clock_step(qts, 100 * 1000 * 1000);
++    unsigned gyro = 0;
++    for (int i = 0; i < 8; i++) {
++        imu_frame(qts, r);
++        g_assert_cmphex(r[0] & 0x40, ==, 0x40);
++        if (r[0] & 0x20) {
++            gyro++;
++        } else {
++            g_assert_cmpint(le16(r + 7), ==, -32768);
++        }
++    }
++    g_assert_cmpuint(gyro, ==, 4);
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -494,5 +555,6 @@ int main(int argc, char **argv)
+     qtest_add_func("/esp32s3/i2c-devices/bus_noise", test_bus_noise);
+     qtest_add_func("/esp32s3/i2c-devices/pin_glitch", test_pin_glitch);
+     qtest_add_func("/esp32s3/i2c-devices/imu", test_imu);
++    qtest_add_func("/esp32s3/i2c-devices/imu_odr", test_imu_odr);
+     return g_test_run();
+ }
+-- 
+2.43.0
+

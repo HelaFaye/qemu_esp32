@@ -1,4 +1,4 @@
-From 9d30d7b5f2bcb7d2dee97b267c520f65ff685872 Mon Sep 17 00:00:00 2001
+From d09d102fb9c48d1ba1670cd0160fe57f3818aa3b Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 28 Dec 2026 19:31:28 +0000
 Subject: [PATCH] esp32s3.gpspi: a slave isn't armed by an ended transaction;

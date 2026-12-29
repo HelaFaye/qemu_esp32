@@ -1,4 +1,4 @@
-## 2026-12-28 — exi-slave's intermittent "seq N after N": TRANS_DONE run late under -icount (patch 0052)
+## 2026-12-28 — exi-slave's intermittent "seq N after N": TRANS_DONE run late under -icount (patch 0053)
 
 `exi-slave (v5.5.6)` failed once in Firmware in QEMU run
 [52360926006](https://github.com/HelaFaye/qemu_esp32/actions/runs/52360926006) (PR #22, which
@@ -8,7 +8,7 @@ seq 11 after 11; 4 preparing polls`.
 ### Cause: the GP-SPI slave model, not ESP-IDF
 
 Reproduced with master `3a55c63`: exi-slave built in `espressif/idf:v5.5.6`, QEMU from the
-series (0001–0051), `check.py --icount 2`. On an idle host the bug showed once in about 8,000
+series (0001–0051, before master gained its own 0052), `check.py --icount 2`. On an idle host the bug showed once in about 8,000
 reads (`--reads 200`, one run in 40). With 8–16 runs in parallel on 4 cores it showed more often:
 2 of 240 runs in one loaded batch.
 
@@ -30,7 +30,7 @@ ESP-IDF v5.5.6 vs v6.1.1: their `spi_slave` ISRs re-arm in the same order (reset
 `restore_cs`, `user_start`, `post_setup_cb`), and `freeze_cs`/`restore_cs` do nothing on the S3.
 That only v5.5.6 failed in CI is most likely exposure: the bug is rare and timing-dependent.
 
-### Fix: patch 0052
+### Fix: patch 0053
 
 - `esp32s3_gpspi_slave_select()` first completes a TRANS_DONE still due: CS falls again only
   after it rose, so a slave is never armed by a transaction that ended.
@@ -57,14 +57,17 @@ firmware that never pulls INT low still fails every read (checked with a mutant 
 
 | | result |
 |---|---|
-| `build.sh`, series 0001–0052, fresh workspace | applies (`git am`) and builds |
-| espressif-qemu.yml's 24 qtest suites, with 0052 | all pass, 110 tests |
+| `build.sh`, series 0001–0053 (after master's 0052, the ICM-45686 rates), fresh workspace | applies (`git am`) and builds |
+| espressif-qemu.yml's 24 qtest suites, on that build | all pass, 111 tests |
+| exi-slave on that build | 10 of 10 plain runs pass; 3 of 3 with `trans-done-delay-ns=50000` |
 | new qtest without the `slave_select` change | fails (`ok 1`) |
-| exi-slave, TRANS_DONE held 50 µs after `desel` (fault injected) | master's model: every read and write fails, all 12 with `seq N after N`, and 3 of the firmware-report checks (`15 FAILED`); with 0052: all pass |
+| exi-slave, TRANS_DONE held 50 µs after `desel` (fault injected) | master's model: every read and write fails, all 12 with `seq N after N`, and 3 of the firmware-report checks (`15 FAILED`); with 0053: all pass |
 | exi-slave, `trans-done-delay-ns=50000` on the final binary | all pass, 3 runs of 3 (master's binary refuses the property) |
-| exi-slave, loaded, old `check.py` | master's model: 3 INT failures in 240 runs, no seq repeat; with 0052: 1 INT failure in 240 |
-| exi-slave, loaded, new `check.py`, both at once | master's model 0 failures in 320 runs; with 0052 0 in 320 |
+| exi-slave, loaded, old `check.py` | master's model: 3 INT failures in 240 runs, no seq repeat; with 0053: 1 INT failure in 240 |
+| exi-slave, loaded, new `check.py`, both at once | master's model 0 failures in 320 runs; with 0053 0 in 320 |
 | exi-slave, final binary, idle | 30 of 30 pass |
+
+Rows 4 onward were measured with the same change applied directly on 0051, before master's 0052 existed; 0052 touches only the ICM-45686.
 
 The natural race was rare throughout (3 seq repeats seen in about 1,000 loaded runs before the
 machine restarted, none in about 800 after), so the loaded comparisons don't show the seq fix
@@ -75,6 +78,22 @@ by themselves. The deterministic qtest and the fault injection do.
 - CI for this branch.
 - That `-icount` timer timing is the only way a slave can see a late TRANS_DONE; the
   `slave_select` change covers any cause.
+
+## 2026-12-28 — patch 0052: the ICM-45686's output rates follow its config registers
+
+- **Why:** SlimeVR-Tracker-ESP is adding a build option for a 102.4 Hz gyro (half the
+  frames per sensor, for trackers carrying many). The model always made frames at
+  204.8 Hz with accel in every second one, so the option could not be measured here.
+- **0052:** `GYRO_CONFIG0` and `ACCEL_CONFIG0` ODR codes 3-12 set each rate (6553.6 Hz >>
+  (code - 3)); frames come at the faster rate, the slower sensor marked absent (header
+  bit clear, -32768) between its samples. Other codes, including 0 after reset, keep
+  204.8/102.4: SlimeVR's default codes (0x8, 0x9) give the same frames as before.
+- **Verified:** the 52 patches apply to BASE `7411393` (`git am`), and the tree equals
+  the one built. `esp32s3-i2c-devices-test` 11/11 (new `imu_odr`: 102.4/102.4,
+  204.8/51.2, 51.2/102.4; `imu` unchanged), `esp32s3-i2spi-test` 8/8. Other suites and
+  the sanitizer run not repeated.
+- **Not modelled:** the chip's own rate limits per power mode, and the timestamp field
+  stays approximate.
 
 ## 2026-12-24 — ASan/UBSan run of the QEMU model tests; patch 0051
 
