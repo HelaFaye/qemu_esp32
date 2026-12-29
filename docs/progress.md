@@ -1,3 +1,17 @@
+## 2026-12-29 — the KiCad plugin shows screens
+
+`kicad/stressrun.py` now captures every display on the board (the models kiboard knows)
+at the end of the run and at each profile `screens_at_s`, as PNGs it writes itself (no
+Pillow), with size and colour count; one colour is reported as blank. The plugin's result
+dialog shows them as images under the verdict text (`ResultDialog`; sizing in `core.py`:
+whole-number enlargement for small OLEDs, shrink-to-fit above 320 px).
+
+Verification (local, QEMU from this repo's series): 26 tests in `test_stressrun.py` and
+`test_stress_plugin.py`, including a real run of the fixture board whose ILI9341 (`j1`) is
+captured at 1 s and at the end, 320x240 PNGs, blank with a blank image; a PNG decodes back
+to its pixels; `pytest kicad/`: 67 passed, 1 skipped. Not verified: the dialog in a real
+KiCad/wx, and a screen with real firmware drawing on it.
+
 ## 2026-12-29 — EM-1: firmware under stress from KiCad (kicad/stressrun.py, plugin)
 
 `kicad/stressrun.py` boots an image on a board read from a KiCad design, adds a stress

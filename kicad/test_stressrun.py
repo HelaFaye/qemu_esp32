@@ -88,3 +88,54 @@ def test_a_real_run_on_a_board_from_kicad(tmp_path):
     p = stressrun.load_profile({"duration_s": 2, "no_reboot": False, "expect": ["never printed"]})
     r = stressrun.run(CARRIER, str(blank), p, tempfile.mkdtemp(dir=str(tmp_path)))
     assert not r["pass"] and r["expected_missing"] == ["never printed"]
+
+
+def test_displays_are_found_by_model():
+    args = ["-device", "ili9341,bus=spi2,cs=2,id=j1", "-device", "xpt2046,bus=spi2,cs=0,id=u2",
+            "-device", "ssd1306,bus=i2c0,address=0x3c,id=oled"]
+    assert stressrun.displays(args) == ["j1", "oled"]
+
+
+def test_png_decodes_to_the_same_pixels():
+    import struct
+    import zlib
+    w, h = 3, 2
+    rgb = bytes(range(18))
+    png = stressrun.png_bytes(w, h, rgb)
+    assert png[:8] == b"\x89PNG\r\n\x1a\n"
+    chunks, pos = {}, 8
+    while pos < len(png):
+        n = struct.unpack(">I", png[pos:pos + 4])[0]
+        kind, data = png[pos + 4:pos + 8], png[pos + 8:pos + 8 + n]
+        assert struct.unpack(">I", png[pos + 8 + n:pos + 12 + n])[0] == zlib.crc32(kind + data) & 0xFFFFFFFF
+        chunks[kind] = data
+        pos += 12 + n
+    assert struct.unpack(">IIBBBBB", chunks[b"IHDR"]) == (w, h, 8, 2, 0, 0, 0)
+    raw = zlib.decompress(chunks[b"IDAT"])
+    assert raw == b"\x00" + rgb[:9] + b"\x00" + rgb[9:]
+    assert b"IEND" in chunks
+
+
+def test_colour_count_and_screen_times():
+    assert stressrun.colour_count(b"\x00\x00\x00" * 10) == 1
+    assert stressrun.colour_count(b"\x00\x00\x00\xff\x00\x00") == 2
+    assert stressrun.load_profile({"duration_s": 5, "screens_at_s": [3, 1]})["screens_at_s"] == [1.0, 3.0]
+    with pytest.raises(ValueError, match="outside the run"):
+        stressrun.load_profile({"duration_s": 5, "screens_at_s": [5]})
+
+
+@pytest.mark.skipif(not shutil.which(boards.QEMU) and not os.path.exists(boards.QEMU), reason="no QEMU")
+def test_screens_are_captured_on_a_board_from_kicad(tmp_path):
+    """The fixture board's ILI9341 (j1) is captured mid-run and at the end, as PNGs; with a
+    blank image nothing draws, so the screen holds one colour and is reported blank."""
+    blank = tmp_path / "blank.bin"
+    blank.write_bytes(b"\xff" * (4 << 20))
+    p = stressrun.load_profile({"duration_s": 3, "no_reboot": False, "screens_at_s": [1]})
+    r = stressrun.run(CARRIER, str(blank), p, tempfile.mkdtemp(dir=str(tmp_path)))
+    assert r["displays"] == ["j1"]
+    assert [s["at_s"] for s in r["screens"]][0] == 1.0 and len(r["screens"]) == 2
+    for sc in r["screens"]:
+        assert "error" not in sc, sc
+        assert (sc["width"], sc["height"]) in ((320, 240), (240, 320))
+        assert open(sc["path"], "rb").read(8) == b"\x89PNG\r\n\x1a\n"
+        assert sc["blank"] is True

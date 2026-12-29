@@ -179,7 +179,8 @@ kicad/stressrun.py board.kicad_pcb flash.bin profile.json --json result.json
  "no_reboot": true,
  "bus_noise": [{"devices": ["u2"], "ber": 1e-6, "nack": 0, "burst": 1}],
  "pin_glitch": [{"pin": 3, "rate": 5, "width_us": 1}],
- "noiserate": {"file": "rates.json", "devices": {"SP2_MISO": "sd"}}}
+ "noiserate": {"file": "rates.json", "devices": {"SP2_MISO": "sd"}},
+ "screens_at_s": [5]}
 ```
 
 - **Fails** if a `fail` pattern appears in the serial log (a panic, an abort, an assert and
@@ -190,6 +191,10 @@ kicad/stressrun.py board.kicad_pcb flash.bin profile.json --json result.json
   board's list. `noiserate` takes each victim net's ber and nack from a
   `noiserate.py --json` result. The result lists the devices, the noise applied and the
   injected-error counters.
+- **Screens.** Every display on the board (ILI9341/9488, ST7789/7735/7796, GC9A01,
+  SSD1306, SH1106) is captured at the end of the run and at each `screens_at_s`. Each is
+  saved as a PNG in the work directory, written by stressrun itself with no Pillow, with
+  its size and colour count; a screen of one colour is reported as blank.
 - The verdict is about that emulated run only, not a measurement of the board.
 
 **The KiCad plugin** (`kicad/plugin/qemu_esp32_stress/`) puts this in the PCB editor:
@@ -198,7 +203,8 @@ Tools > External Plugins > qemu_esp32: run firmware under stress (also a toolbar
 - **What it does.** It asks for the image and the profile, runs `stressrun.py` on the
   saved board file in a separate Python (KiCad's own needs none of this repository's
   dependencies), and shows the verdict, noise, counters, kiboard's report and the serial
-  log's tail.
+  log's tail, with each captured screen as an image under the text. A small OLED is
+  enlarged by a whole factor, a large panel shrunk to 320 px.
 - **Settings.** The last choices are kept beside the board in
   `<board>.kicad_pcb.qemu-stress.json`. Its `python` picks the interpreter, and its `env`
   adds variables such as `QEMU_XTENSA` and `QEMU_BIOS`, which a desktop-launched KiCad
@@ -215,4 +221,4 @@ Tests: `test_stressrun.py` (profiles, noise from noiserate, unknown devices, the
 and a real run of the fixture board in QEMU, skipped without it) and
 `test_stress_plugin.py` (core.py, and that the action registers inside KiCad, with
 stand-in pcbnew and wx modules). The plugin's dialogs have not been run in a real KiCad
-here. Screens (a display's framebuffer) are not shown yet.
+here.
