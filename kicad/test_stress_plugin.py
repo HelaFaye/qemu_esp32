@@ -75,7 +75,9 @@ def test_registers_one_action_inside_kicad(monkeypatch):
             registered.append(self)
 
     monkeypatch.setitem(sys.modules, "pcbnew", types.SimpleNamespace(ActionPlugin=ActionPlugin))
-    monkeypatch.setitem(sys.modules, "wx", types.ModuleType("wx"))
+    wx = types.ModuleType("wx")
+    wx.Dialog = type("Dialog", (), {})          # ResultDialog's base class
+    monkeypatch.setitem(sys.modules, "wx", wx)
     for mod in ("qemu_esp32_stress.action", "qemu_esp32_stress"):
         sys.modules.pop(mod, None)
     pkg = importlib.import_module("qemu_esp32_stress")
@@ -93,3 +95,27 @@ def test_registers_nothing_outside_kicad(monkeypatch):
     pkg = importlib.import_module("qemu_esp32_stress")
     assert pkg.StressAction is None
     sys.modules.pop("qemu_esp32_stress", None)
+
+
+@pytest.mark.parametrize("size, expected", [
+    ((128, 64), (256, 128)),        # an OLED: whole-number enlargement
+    ((320, 240), (320, 240)),
+    ((480, 320), (320, 213)),       # shrunk to fit, aspect kept
+    ((240, 320), (240, 320)),
+])
+def test_display_size(size, expected):
+    assert core.display_size(*size) == expected
+
+
+def test_screens_in_the_summary_and_the_dialog_list(tmp_path):
+    png = tmp_path / "s.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n")
+    result = {"pass": True, "displays": ["j1", "oled"],
+              "screens": [{"device": "j1", "at_s": 3.0, "path": str(png), "width": 320,
+                           "height": 240, "colours": 1, "blank": True},
+                          {"device": "oled", "at_s": 3.0, "error": "no console"}]}
+    text = core.summarize(result)
+    assert "Screen j1 at 3.0 s: 320x240, blank (one colour)" in text
+    assert "Screen oled at 3.0 s: not captured (no console)" in text
+    assert core.screen_entries(result) == [("j1 at 3.0 s: 320x240, blank (one colour)", str(png), (320, 240))]
+    assert "the run ended early" in core.summarize({"pass": False, "displays": ["j1"], "screens": []})

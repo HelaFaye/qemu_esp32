@@ -62,6 +62,31 @@ def build_command(root, python, board, flash, profile, out_json, workdir):
             "--workdir", workdir, "--json", out_json]
 
 
+def display_size(width, height, max_w=320, max_h=320):
+    """The size to show a screen at: a small one (an OLED) enlarged by a whole factor so its
+    pixels stay sharp, a large one shrunk to fit; the aspect ratio is kept."""
+    if width <= 0 or height <= 0:
+        raise ValueError("empty screen")
+    if width <= max_w and height <= max_h:
+        k = max(1, min(max_w // width, max_h // height))
+        return width * k, height * k
+    s = min(max_w / width, max_h / height)
+    return max(1, int(width * s)), max(1, int(height * s))
+
+
+def screen_entries(result):
+    """(label, png path, display size) for each captured screen the dialog can show; a
+    capture that failed is listed in the summary text instead."""
+    out = []
+    for sc in result.get("screens", []):
+        if sc.get("path") and os.path.isfile(sc["path"]):
+            label = "%s at %.1f s: %dx%d, %s" % (
+                sc["device"], sc["at_s"], sc["width"], sc["height"],
+                "blank (one colour)" if sc.get("blank") else "%d colours" % sc["colours"])
+            out.append((label, sc["path"], display_size(sc["width"], sc["height"])))
+    return out
+
+
 def summarize(result, max_log_lines=25):
     """The result dialog's text."""
     lines = ["PASS" if result.get("pass") else "FAIL"]
@@ -76,6 +101,15 @@ def summarize(result, max_log_lines=25):
         lines.append("Pin glitches on GPIO%d: %g a second" % (g["pin"], g["rate"]))
     for name, c in sorted(result.get("counters", {}).items()):
         lines.append("  %s: %s" % (name, c))
+    for sc in result.get("screens", []):
+        if "error" in sc:
+            lines.append("Screen %s at %.1f s: not captured (%s)" % (sc["device"], sc["at_s"], sc["error"]))
+        else:
+            lines.append("Screen %s at %.1f s: %dx%d, %s" % (
+                sc["device"], sc["at_s"], sc["width"], sc["height"],
+                "blank (one colour)" if sc.get("blank") else "%d colours" % sc["colours"]))
+    if result.get("displays") and not result.get("screens"):
+        lines.append("Displays %s: no screen captured (the run ended early)" % ", ".join(result["displays"]))
     if result.get("board_report"):
         lines += ["", "Board (kiboard):", result["board_report"].rstrip()]
     tail = result.get("log_tail", [])[-max_log_lines:]

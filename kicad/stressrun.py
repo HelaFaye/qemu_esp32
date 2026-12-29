@@ -15,7 +15,13 @@ The profile (JSON):
      "no_reboot": true,                      # a reset ends the run, and fails it
      "bus_noise": [{"devices": ["u2"], "ber": 1e-6, "nack": 0, "burst": 1}],
      "pin_glitch": [{"pin": 3, "rate": 5, "width_us": 1}],
-     "noiserate": {"file": "rates.json", "devices": {"SP2_MISO": "sd"}}}
+     "noiserate": {"file": "rates.json", "devices": {"SP2_MISO": "u2"}},
+     "screens_at_s": [5]}                    # extra captures; the end is always captured
+
+Every display on the board (the models kiboard knows: ILI9341/9488, ST7789/7735/7796,
+GC9A01, SSD1306, SH1106) is captured at the end of the run and at any `screens_at_s`, as
+PNG files in the work directory, with their size and how many colours they hold: one
+colour is reported as blank.
 
 `noiserate` takes the ber and nack per victim net from a kicad/noiserate.py --json
 result, for the devices named. Device names are the ids kiboard gives the board's parts
@@ -27,9 +33,11 @@ import argparse
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import time
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "firmware"))
@@ -37,7 +45,9 @@ sys.path.insert(0, HERE)
 
 ALWAYS_FAIL = ["Guru Meditation", r"abort\(\) was called", "Backtrace:", "assert failed",
                "Task watchdog got triggered"]
-KEYS = {"duration_s", "expect", "fail", "no_reboot", "bus_noise", "pin_glitch", "noiserate"}
+KEYS = {"duration_s", "expect", "fail", "no_reboot", "bus_noise", "pin_glitch", "noiserate",
+        "screens_at_s"}
+DISPLAY_MODELS = ("ili9341", "ili9488", "st7789", "st7735", "st7796", "gc9a01", "ssd1306", "sh1106")
 
 
 def load_profile(profile, base_dir="."):
@@ -49,9 +59,13 @@ def load_profile(profile, base_dir="."):
            "expect": list(profile.get("expect", [])),
            "fail": ALWAYS_FAIL + [p for p in profile.get("fail", []) if p not in ALWAYS_FAIL],
            "no_reboot": bool(profile.get("no_reboot", True)),
-           "bus_noise": [], "pin_glitch": []}
+           "bus_noise": [], "pin_glitch": [],
+           "screens_at_s": sorted(float(t) for t in profile.get("screens_at_s", []))}
     if out["duration_s"] <= 0:
         raise ValueError("duration_s must be positive")
+    for t in out["screens_at_s"]:
+        if not 0 <= t < out["duration_s"]:
+            raise ValueError("screens_at_s %g is outside the run (0 to %g s)" % (t, out["duration_s"]))
     for pattern in out["expect"] + out["fail"]:
         re.compile(pattern)
     for i, n in enumerate(profile.get("bus_noise", [])):
@@ -91,6 +105,55 @@ def device_ids(args):
         if m:
             ids.append(m.group(1))
     return ids
+
+
+def displays(args):
+    """The ids of the display devices in QEMU arguments."""
+    out = []
+    for a in args:
+        model = a.split(",", 1)[0]
+        m = re.search(r"(?:^|,)id=([^,]+)", a)
+        if model in DISPLAY_MODELS and m:
+            out.append(m.group(1))
+    return out
+
+
+def png_bytes(width, height, rgb):
+    """An RGB image as PNG bytes (no Pillow): 8-bit truecolour, one filter-0 row each."""
+    stride = width * 3
+    raw = b"".join(b"\x00" + rgb[y * stride:(y + 1) * stride] for y in range(height))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data +
+                struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def colour_count(rgb, limit=4096):
+    """Distinct colours (stops counting at limit)."""
+    seen = set()
+    for i in range(0, len(rgb) - 2, 3):
+        seen.add(rgb[i:i + 3])
+        if len(seen) >= limit:
+            break
+    return len(seen)
+
+
+def capture(node, device, workdir, at_s):
+    """One display's screen: a PNG beside the logs, with its size and colours."""
+    ppm = os.path.join(workdir, "screen-%s-%gs.ppm" % (device, at_s))
+    try:
+        w, h, rgb = node.screendump(ppm, device=device)
+    except Exception as e:                                   # noqa: BLE001
+        return {"device": device, "at_s": at_s, "error": str(e)}
+    png = ppm[:-4] + ".png"
+    with open(png, "wb") as f:
+        f.write(png_bytes(w, h, rgb[:w * h * 3]))
+    os.remove(ppm)
+    colours = colour_count(rgb[:w * h * 3])
+    return {"device": device, "at_s": at_s, "path": png, "width": w, "height": h,
+            "colours": colours, "blank": colours <= 1}
 
 
 def noise_args(profile, ids):
@@ -134,18 +197,26 @@ def run(board_path, flash, profile, workdir):
         return {"pass": False, "reasons": ["nothing to emulate on this board"],
                 "board_report": b.report(), "devices": []}
     ids = device_ids(b.args)
+    screens_on = displays(b.args)
     extra = noise_args(profile, ids)
     node = boards.boot("kicad:" + board_path, flash, workdir, name="stress",
                        no_reboot=profile["no_reboot"], extra=extra)
     start = time.time()
     exited = False
+    screens = []
+    pending = list(profile["screens_at_s"])
     try:
         while time.time() - start < profile["duration_s"]:
             if node.proc.poll() is not None:
                 exited = True
                 break
+            while pending and time.time() - start >= pending[0]:
+                at = pending.pop(0)
+                screens += [capture(node, d, workdir, at) for d in screens_on]
             time.sleep(0.2)
         counters = {}
+        if not exited:
+            screens += [capture(node, d, workdir, round(time.time() - start, 1)) for d in screens_on]
         if not exited:
             for i, _ in enumerate(profile["bus_noise"]):
                 try:
@@ -165,6 +236,7 @@ def run(board_path, flash, profile, workdir):
     out.update({"ran_s": round(time.time() - start, 2), "devices": ids,
                 "board_report": b.report(), "noise": profile["bus_noise"],
                 "glitches": profile["pin_glitch"], "counters": counters,
+                "displays": screens_on, "screens": screens,
                 "log_tail": log.splitlines()[-40:], "workdir": workdir,
                 "note": "An emulated run under the given profile, not a measurement of the board."})
     return out

@@ -82,9 +82,34 @@ class StressAction(pcbnew.ActionPlugin):
 
     def _show(self, parent, busy, result):
         busy.Destroy()
-        import wx.lib.dialogs
         title = "%s: %s" % (self.name, "PASS" if result.get("pass") else "FAIL")
-        dlg = wx.lib.dialogs.ScrolledMessageDialog(parent, core.summarize(result), title,
-                                                   size=(760, 560))
+        dlg = ResultDialog(parent, title, core.summarize(result), core.screen_entries(result))
         dlg.ShowModal()
         dlg.Destroy()
+
+
+class ResultDialog(wx.Dialog):
+    """The verdict as text, and each captured screen as an image under it."""
+
+    def __init__(self, parent, title, text, screens):
+        wx.Dialog.__init__(self, parent, title=title, size=(780, 640),
+                           style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER)
+        outer = wx.BoxSizer(wx.VERTICAL)
+        box = wx.TextCtrl(self, value=text, style=wx.TE_MULTILINE | wx.TE_READONLY | wx.HSCROLL)
+        box.SetFont(wx.Font(9, wx.FONTFAMILY_TELETYPE, wx.FONTSTYLE_NORMAL, wx.FONTWEIGHT_NORMAL))
+        outer.Add(box, 1, wx.EXPAND | wx.ALL, 8)
+        if screens:
+            pane = wx.ScrolledWindow(self, style=wx.HSCROLL)
+            pane.SetScrollRate(16, 0)
+            row = wx.BoxSizer(wx.HORIZONTAL)
+            for label, path, (w, h) in screens:
+                col = wx.BoxSizer(wx.VERTICAL)
+                image = wx.Image(path, wx.BITMAP_TYPE_PNG).Scale(w, h, wx.IMAGE_QUALITY_NEAREST)
+                col.Add(wx.StaticBitmap(pane, bitmap=wx.Bitmap(image)), 0, wx.ALL, 4)
+                col.Add(wx.StaticText(pane, label=label), 0, wx.LEFT | wx.RIGHT, 4)
+                row.Add(col, 0, wx.ALL, 4)
+            pane.SetSizer(row)
+            pane.SetMinSize((-1, max(h for _, _, (_, h) in screens) + 48))
+            outer.Add(pane, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, 8)
+        outer.Add(self.CreateButtonSizer(wx.OK), 0, wx.ALIGN_RIGHT | wx.ALL, 8)
+        self.SetSizer(outer)
