@@ -69,7 +69,10 @@ What noise does to a digital design shows up as errors on its wires:
 - **Sources with timing.** Noise tied to events: a motor starting, the radio transmitting
   (the S3's own LoRa TX coupling into its SPI bus), a switching regulator's frequency.
 - With a board from KiCad (5), the rates can follow the routing: a long, unshielded line
-  or one running alongside the radio's feed gets more errors than a short, guarded one.
+  or one running alongside the radio's feed gets more errors than a short, guarded one
+  **(exists: `kicad/noiserate.py`)**: the coupled voltage from an `emsim.py` solve against
+  the receiver's noise margin, then a rate from the aggressor's edge rate and the
+  receiver's sampling window, both given, never assumed.
 
 ## 3. Voltage fault injection (VFI)
 
@@ -159,4 +162,4 @@ solids (EM-3). Their results are derived values for that geometry, not measureme
 | Bus and pin errors | Bit flips (SPI, I2C), lost ACKs, pin glitches | Stuck lines, UART errors, SD CRC errors, noise tied to events |
 | Supply | Brown-out detector, power cuts, parts on their own supply | Flash power-down in a dip, cuts mid-program/erase, outputs of unpowered parts |
 | Glitches | Skips, register and memory faults at an instruction; campaigns | Faults by time and probability, multiple faults |
-| KiCad | Boards from a `.kicad_pcb` or netlist; nets solved in openEMS (`kicad/emsim.py`) into pin delay and capacitance | Error rates from the routing and the solved coupling; a KiCad action plugin; cable coupling and the antenna among FreeCAD solids in openEMS |
+| KiCad | Boards from a `.kicad_pcb` or netlist; nets solved in openEMS (`kicad/emsim.py`) into pin delay and capacitance, and into coupled-noise margins and bus-noise rates (`kicad/noiserate.py`) | A KiCad action plugin; cable coupling and the antenna among FreeCAD solids in openEMS |

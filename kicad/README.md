@@ -126,5 +126,41 @@ port that crosses a finger or ends on floating copper shows as a large S21 loss 
 Its results are derived values for that geometry, stackup and port choice, not
 measurements; CI runs `test_emsim.py` only, which needs no openEMS.
 
-Next (docs/stress-testing.md, 5): from those numbers and the routing (lengths, nets side
-by side, distance to the antenna) to bus-noise rates per net, and a KiCad action plugin.
+## Coupling to bus-noise rates (noiserate.py)
+
+`noiserate.py` takes an `emsim.py --out` result (it keeps the raw S-parameters) and gives,
+per victim net and aggressor, the voltage the aggressor's edge couples in, against the
+receiver's noise margin; then, only from rates you give it, the emulator's bit-error rate:
+
+```sh
+kicad/noiserate.py result.json --swing 3.3 --rise 2e-9 --margin 0.8          # margins only
+kicad/noiserate.py result.json --swing 3.3 --rise 2e-9 --margin 0.8 \
+    --receiver SP2_MISO=far --edges SP2_CLK=40e6 --window 5e-9 --device SP2_MISO=sd
+```
+
+- **The edge.** A raised-cosine edge of `--swing` volts and `--rise` (10-90 %), launched as
+  the incident wave at the aggressor's driven end. Its spectrum falls as 1/f^3. An edge
+  shorter than 8 / fmax (0.77 ns 10-90 at 5 GHz) is refused; at that limit the
+  band-truncation error is under 0.1 % of the peak on the worst case, a differentiating
+  coupling.
+- **The waveform.** Per victim end: the inverse transform (plain-Python FFT, zero-padded to
+  about 10 ps) of the solved transfer times the edge spectrum, integrated
+  trapezoidally. S(0) = 0: no DC path between nets.
+- **The margin.** Peak |coupled voltage| at each end, `--margin` (datasheet VIL - VOL or
+  VOH - VIH; it is not looked up), the ratio, and the time spent beyond it.
+- **The rate**, only with `--edges` (aggressor edges a second, both directions) and
+  `--window` (the receiver's sampling window). Edges are taken as random arrivals, so a
+  window is hit with probability 1 - exp(-edges x (t_over + window)); aggressors combine
+  as independent. For I2C the address ACK is one bit, so nack = ber. `--device NET=DEV`
+  prints the `boards.bus_noise()` call.
+- **What it can't know, and says** (in every result's `caveats`): the solve's ports are
+  50 ohm loads with only each net's first end driven, so a real CMOS driver into a
+  high-impedance input couples differently; an aggressor locked to the victim's clock is
+  not random. Results are derived values, not measurements.
+
+Tests (`test_noiserate.py`, no openEMS) check the transform on closed-form couplings: a
+differentiator S = j 2 pi f tau peaks at tau x the edge's slope within 0.1 %, at the band
+limit too; a delay shifts the peak by exactly that delay; an irregular grid is
+interpolated; and the margin, rate and command line.
+
+Next (docs/stress-testing.md, 5): a KiCad action plugin.
