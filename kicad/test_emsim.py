@@ -195,3 +195,19 @@ def test_a_board_without_stackup_or_with_inner_layers_is_refused(tmp_path):
                                '(layer "B.Cu" (type "copper") (thickness 0.035))))'))
     with pytest.raises(ValueError):
         emsim.board(str(p))
+
+
+def test_solve_defaults_stop_late_and_leave_the_substrate_lossless():
+    """A run stopped at -25 dB, or a substrate whose loss is a constant conductivity, put a
+    floor under weak low-frequency coupling (docs/progress.md, 2026-12-30): the defaults
+    are -50 dB and lossless, with room in the step limit to get there."""
+    import inspect
+    p = inspect.signature(emsim.solve).parameters
+    assert p["end_criteria"].default == pytest.approx(1e-5)
+    assert p["dielectric_loss"].default == "none"
+    assert p["max_steps"].default >= 400000
+
+
+def test_solve_refuses_an_unknown_loss_model(geo, tmp_path):
+    with pytest.raises(ValueError, match="dielectric_loss"):
+        emsim.solve(geo, {}, "GND", str(tmp_path), dielectric_loss="debye")
