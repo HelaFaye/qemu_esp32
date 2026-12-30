@@ -1,3 +1,45 @@
+## 2026-12-30 — first emsim.py solve of a real board in the cloud container; noiserate margins
+
+openEMS was built from openEMS-Project `4010365` (`update_openEMS.sh /opt/openems --python
+--disable-GUI`; CSXCAD `4ccdcbf`, openEMS `74da1f2`, Python 3.13, numpy 2.6). Board:
+AllTheFish's SP2 daughterboard (`hardware/sp2-board/AllTheFish_SP2_Daughterboard.kicad_pcb`
+on `claude/sp2-board-design` at `1ccc0cd`, sha256 `8663ddf111b96c08…`; 36.5 x 19 mm, two
+layers, 1.11 mm, eps_r 4.5, tan delta 0.02).
+
+```sh
+kicad/emsim.py AllTheFish_SP2_Daughterboard.kicad_pcb --net SP2_CLK=J1.4,J2.4 \
+  --net SP2_CS=J1.7,J2.7 --net SP2_GC_IN=J1.6,J2.6 \
+  --ground SP2_GND_CONTACT_2,SP2_GND_CONTACT_8 --res 0.15 --fmax 4e9 --out sp2-result.json
+```
+
+- **Timing.** 1.56 M cells per run; 84.6-94.6 k steps to -25 dB; 141-169 s per net at
+  874-965 MCells/s on a 4-core cloud container (AVX2 CPU engine), against 12-14 min and
+  140-180 MCells/s recorded earlier on a Ryzen 7 7730U.
+- **Ports.** Against `SP2_GND_CONTACT_2` alone, only `SP2_CLK` and `SP2_CS` get ports.
+  `SP2_GC_IN`, `SP2_GC_OUT` and `SP2_INT` find no reference copper on their J1 pads'
+  layer. Adding `SP2_GND_CONTACT_8` gives `SP2_GC_IN` a port, but onto that net's 12.6 mm
+  track, which has no DC path to the main ground: its result (S11 -0.44 dB, S21 -15 dB at
+  200 MHz) is the floating-port artefact this README warns of, and it is excluded. A lead
+  for the board, not a verdict: those three nets have no main ground copper beside their
+  J1 pads on the same layer.
+- **Lines** (effective, pads and ports included). SP2_CLK 86.2 ohm, 249 ps, 2.88 pF;
+  SP2_CS 71.3 ohm, 120 ps, 1.68 pF.
+- **Reciprocity.** CS <-> GC_IN near-end coupling agrees within 0.2 dB driven from either
+  side; CLK <-> CS agrees at 1 GHz (-29.1 / -29.5 dB) but differs by up to 6 dB at
+  200 MHz, where it is near -50 dB.
+- **noiserate.py** (CLK <-> CS; aggressor driven at J1, the GameCube side; receiver at J2,
+  the mainboard side; swing 3.3 V; rise 1, 2, 5 ns). Peak coupled voltage 7.8-9.7 mV at
+  either end. Margins from the ESP32-S3 datasheet v2.2, Table 5-4 (VIH >= 0.75 VDD,
+  VIL <= 0.25 VDD, VOH >= 0.8 VDD, VOL <= 0.1 VDD): 0.165 V (ESP32-to-ESP32 high level)
+  is at least 17x the peak; 0.495 V (low level) at least 51x; a rail-to-rail driver's
+  0.825 V at least 85x. The GameCube side's output levels and rise times are not known,
+  hence the sweep and the three margins.
+- **Caveat.** The peaks barely move with rise time (9.7 mV at 1 ns, 8.9 mV at 5 ns),
+  which points to a low-frequency floor in the solved coupling rather than edge-driven
+  crosstalk, so they are an upper bound. As always: 50 ohm ports, one-ended drive,
+  derived values, not measurements. No rates were computed: no aggressor edge rate or
+  sampling window was given.
+
 ## 2026-12-29 — the KiCad plugin shows screens
 
 `kicad/stressrun.py` now captures every display on the board (the models kiboard knows)
