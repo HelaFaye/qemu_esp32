@@ -89,12 +89,17 @@ kicad/emsim.py board.kicad_pcb --net ... --ground GND --merge a.json b.json --ou
 - **What is modelled.** Only the chosen nets and the reference copper: other nets (a
   supply held by decoupling capacitors that are not modelled) would be floating islands
   ringing for tens of ns; they're listed under `nets_not_modelled`. Copper is zero-thickness
-  PEC at each layer's height, the dielectric lossy at fmax / 2.
+  PEC at each layer's height, the dielectric lossless by default. `--dielectric-loss
+  conductivity` models tan delta as a constant conductivity (exact at fmax / 2), which
+  is also a DC leakage path between nets on opposite faces: below tan delta x fmax / 2
+  it sets a floor under their coupling (10 dB at 10 MHz on the SP2 daughterboard). Above
+  100 MHz the two agree within 0.4 dB there.
 - **The solve.** One run per net, its first port excited (Gaussian, 0 to `--fmax`), every
-  port loaded. A board's two ground pours make a parallel-plate cavity whose GHz modes
-  decay slowly (Q ~ 1 / tan delta), so a run can stop at its step limit before the energy
-  falls 25 dB; the record (tens of ns) also limits the lowest frequency it resolves to a
-  few tens of MHz.
+  port loaded. A run stops when its energy has fallen `--end-db` (default -50 dB) or at
+  `--max-steps` (600 k; the timing record says when). A board can ring slowly, and a run
+  stopped early leaves that ringing in the record and raises the low-frequency coupling:
+  on the SP2 daughterboard -25 dB was 5-7 dB high below 50 MHz, while -50 dB agrees with
+  -75 dB within 0.6 dB. A -50 dB run is about 2.6 times as long as a -25 dB one.
 - **The reduction.** Per net: S11 and S21 at 200 MHz, 500 MHz and 1 GHz, near- and far-end
   coupling to each other net, and the net as a uniform line, Z0 and one-way delay td,
   inverted from S11 and S21 over 200 MHz-1.5 GHz (`line_params`, checked on a closed-form
@@ -118,8 +123,10 @@ kicad/emsim.py board.kicad_pcb --net ... --ground GND --merge a.json b.json --ou
 
 The openEMS modules come from openEMS-Project's `update_openEMS.sh PREFIX --python
 --disable-GUI` (Python modules in `PREFIX/venv`; set `LD_LIBRARY_PATH=PREFIX/lib`). A solve is
-12-14 min per net (1.6 M cells at 0.15 mm on a 37 x 19 mm board, 80-86 k steps to
--25 dB, 140-180 MCells/s on four cores); 2.5-3 min per net at 870-970 MCells/s on a 4-core cloud container, docs/progress.md 2026-12-30). openEMS's `Unused primitive (type: Polygon)` warnings
+12-14 min per net to -25 dB (1.6 M cells at 0.15 mm on a 37 x 19 mm board, 80-86 k
+steps, 140-180 MCells/s on four cores; 2.5-3 min at 870-970 MCells/s on a 4-core cloud
+container). To the -50 dB default that board takes about 230 k steps: about 4 min per
+net in the cloud container with `OPENEMS_ENGINE=cpu` (docs/progress.md, 2026-12-30). openEMS's `Unused primitive (type: Polygon)` warnings
 are a via's pad lying wholly inside a pad or pour of the same copper at the same priority:
 harmless. Near-end coupling should come out the same driven from either net (S_ij = S_ji); a
 port that crosses a finger or ends on floating copper shows as a large S21 loss instead.

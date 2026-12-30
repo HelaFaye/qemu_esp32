@@ -371,12 +371,24 @@ def run_timing(stats_text, wall_s, max_steps=None):
     return t
 
 
-def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=120000,
-          end_criteria=10 ** (-25 / 10), excite=None, excitation="bandpass",
-          dielectric_loss="conductivity"):
+END_DB = -50          # the energy decay at which a run stops; see DIELECTRIC_LOSS
+MAX_STEPS = 600000
+# "none": a lossless substrate. "conductivity": tan delta as a constant conductivity, exact
+# only at fmax / 2. A constant conductivity is a DC leakage path between nets on opposite
+# faces: below tan delta * fmax / 2 it outweighs their capacitive coupling and sets a
+# floor under it (on the SP2 daughterboard, 10 dB at 10 MHz). Stopping at -25 dB left
+# the board's slow ringing in the record and raised the floor 5-7 dB more; at -50 dB the
+# solve agrees with -75 dB within 0.6 dB (docs/progress.md, 2026-12-30).
+DIELECTRIC_LOSS = "none"
+
+
+def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=MAX_STEPS,
+          end_criteria=10 ** (END_DB / 10), excite=None, dielectric_loss=DIELECTRIC_LOSS):
     """Run openEMS: one run per net, its first port excited, every port loaded with 50 ohm.
     nets: {name: [near_pad, far_pad]}. Returns {"settings", "ports", "runs": {net:
     {"f": [...], "s": {port: [(re, im), ...]}}}}"""
+    if dielectric_loss not in ("none", "conductivity"):
+        raise ValueError("dielectric_loss is 'none' or 'conductivity', not %r" % dielectric_loss)
     _openems()
     import numpy as np
     from CSXCAD import ContinuousStructure
@@ -406,10 +418,7 @@ def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=1200
         path = os.path.join(workdir, net)
         os.makedirs(path, exist_ok=True)
         fdtd = openEMS(NrTS=max_steps, EndCriteria=end_criteria)
-        if excitation == "baseband":
-            fdtd.SetGaussExcite(0.0, fmax)
-        else:
-            fdtd.SetGaussExcite(fmax / 2, fmax / 2)
+        fdtd.SetGaussExcite(fmax / 2, fmax / 2)
         fdtd.SetBoundaryCond(["PML_8"] * 6)
         csx = ContinuousStructure()
         fdtd.SetCSX(csx)
@@ -471,7 +480,9 @@ def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=1200
             s["%s.%s" % (p["net"], p["end"])] = [(float(v.real), float(v.imag)) for v in sij]
         runs[net] = {"f": f, "s": s, "engine": timing["engine"], "timing": timing}
     return {"settings": {"fmax_hz": fmax, "res_mm": res, "air_mm": air, "max_steps": max_steps,
-                         "end_criteria": end_criteria, "boundary": "PML_8",
+                         "end_criteria": end_criteria,
+                         "end_db": round(10 * math.log10(end_criteria), 3),
+                         "dielectric_loss": dielectric_loss, "boundary": "PML_8",
                          "excitation": "Gaussian, f0 = fc = fmax / 2",
                          "port_impedance_ohm": 50, "reference_nets": refs,
                          "nets_not_modelled": dropped,
@@ -629,6 +640,11 @@ def main():
     ap.add_argument("--res", type=float, default=0.1, help="mesh cell, mm")
     ap.add_argument("--workdir", default="emsim-work")
     ap.add_argument("--excite", help="only these nets (comma-separated)")
+    ap.add_argument("--end-db", type=float, default=END_DB,
+                    help="stop a run when its energy has fallen this far (default %(default)s dB)")
+    ap.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    ap.add_argument("--dielectric-loss", choices=("none", "conductivity"), default=DIELECTRIC_LOSS,
+                    help="'conductivity' adds a DC leakage path; see the README")
     ap.add_argument("--geometry", help="write the extracted geometry and ports and stop")
     ap.add_argument("--out", help="the JSON result (raw S-parameters and the reduction)")
     ap.add_argument("--result", help="reduce a saved --out result again instead of solving")
@@ -674,8 +690,10 @@ def main():
             raise SystemExit("--merge: %s" % e)
         res.pop("reduced", None)
     else:
-        res = solve(geo, nets, a.ground, a.workdir, a.fmax, a.res,
-                    excite=a.excite.split(",") if a.excite else None)
+        res = solve(geo, nets, a.ground, a.workdir, a.fmax, a.res, max_steps=a.max_steps,
+                    end_criteria=10 ** (a.end_db / 10),
+                    excite=a.excite.split(",") if a.excite else None,
+                    dielectric_loss=a.dielectric_loss)
         res["inputs"] = {"board": os.path.basename(a.board), "sha256": geo["sha256"],
                          "ground": a.ground, "nets": nets}
     res["reduced"] = reduce(res)
