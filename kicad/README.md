@@ -125,7 +125,7 @@ The openEMS modules come from openEMS-Project's `update_openEMS.sh PREFIX --pyth
 --disable-GUI` (Python modules in `PREFIX/venv`; set `LD_LIBRARY_PATH=PREFIX/lib`). A solve is
 12-14 min per net to -25 dB (1.6 M cells at 0.15 mm on a 37 x 19 mm board, 80-86 k
 steps, 140-180 MCells/s on four cores; 2.5-3 min at 870-970 MCells/s on a 4-core cloud
-container). To the -50 dB default that board takes about 230 k steps: about 4 min per
+container). To the -50 dB default that board takes 214-233 k steps: 340-364 s per
 net in the cloud container with `OPENEMS_ENGINE=cpu` (docs/progress.md, 2026-12-30). openEMS's `Unused primitive (type: Polygon)` warnings
 are a via's pad lying wholly inside a pad or pour of the same copper at the same priority:
 harmless. Near-end coupling should come out the same driven from either net (S_ij = S_ji); a

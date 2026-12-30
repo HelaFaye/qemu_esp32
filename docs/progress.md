@@ -1,3 +1,48 @@
+## 2026-12-30 (later) — emsim.py's low-frequency floor found and fixed; the SP2 numbers corrected
+
+The first SP2 solve (entry below) had CLK<-CS coupling flat near -50 dB from 10 to 100
+MHz, where coupling with no DC path falls 20 dB/decade. Two causes, each tested in
+isolation:
+
+- **Stopping at -25 dB.** The board rings slowly; a -25 dB stop (3.6 ns of record) cut
+  that ringing off and raised the coupling 5-7 dB below 50 MHz. Stops at -50 dB
+  (9.4 ns) and -75 dB (24.4 ns; 600 k step limit, -68 dB reached) agree within 0.6 dB
+  at every reported frequency.
+- **Substrate loss as a constant conductivity** (tan delta at fmax / 2). That is a DC
+  leakage path between nets on opposite faces. Below tan delta x fmax / 2 (40 MHz here)
+  it outweighs the capacitive coupling between CLK's F.Cu and CS's B.Cu contacts: about
+  10 dB at 10 MHz. Above 100 MHz lossless and lossy agree within 0.4 dB, and the
+  through loss at 2 GHz moves 0.06 dB.
+- **Ruled out.** The excitation (a pulse rich down to DC changed nothing on two-trace
+  test boards, within 1.4 dB) and the ground copper (SP2's reference is one connected
+  piece across both layers).
+
+`emsim.py` now defaults to `--end-db -50`, `--max-steps 600000` and `--dielectric-loss
+none`; `--dielectric-loss conductivity` keeps the old model. Both settings are recorded
+in each result.
+
+**SP2 re-solved with the defaults** (CLK and CS only, `--ground SP2_GND_CONTACT_2`,
+0.15 mm, fmax 4 GHz). 214-233 k steps, 340-364 s per net at about 1,000 MCells/s
+(4-core cloud container, `OPENEMS_ENGINE=cpu`).
+
+- **Shape.** Near-end CLK<-CS falls from -71.6 dB at 10 MHz to -51.1 dB at 100 MHz
+  (19.9 dB/decade).
+- **Reciprocity.** Driving either net gives the same near-end coupling within 0.3 dB at
+  every reported frequency up to 2 GHz; the first solve differed by up to 6 dB at
+  200 MHz.
+- **Lines.** CLK 89.3 ohm, 239 ps; CS 81.5 ohm, 110 ps. The first solve's 86.2 and
+  71.3 ohm had GC_IN, with its port onto the floating CONTACT_8 track, in the model.
+- **noiserate.py** (aggressor at J1, receiver at J2, 3.3 V swing). Peak coupled voltage
+  15.2 / 7.2 / 2.8 mV at 1 / 2 / 5 ns rise, falling as 1 / rise time as edge-driven
+  crosstalk should. Against the tightest margin (0.165 V, ESP32-S3 datasheet v2.2
+  Table 5-4) that is 11x / 23x / 60x.
+
+**This corrects the entry below.** It gave 7.8-9.7 mV, at least 17x, and called the peaks
+an upper bound. The floor lifted the low frequencies but the record also understated the
+fast-edge content, so for a 1 ns edge the corrected peak is higher (15.2 mV) and the
+headroom lower (11x). The GameCube side's levels and edge rate are still unknown, so no
+rate is computed.
+
 ## 2026-12-30 — first emsim.py solve of a real board in the cloud container; noiserate margins
 
 openEMS was built from openEMS-Project `4010365` (`update_openEMS.sh /opt/openems --python
