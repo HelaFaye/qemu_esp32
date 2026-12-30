@@ -119,7 +119,7 @@ kicad/emsim.py board.kicad_pcb --net ... --ground GND --merge a.json b.json --ou
 The openEMS modules come from openEMS-Project's `update_openEMS.sh PREFIX --python
 --disable-GUI` (Python modules in `PREFIX/venv`; set `LD_LIBRARY_PATH=PREFIX/lib`). A solve is
 12-14 min per net (1.6 M cells at 0.15 mm on a 37 x 19 mm board, 80-86 k steps to
--25 dB, 140-180 MCells/s on four cores). openEMS's `Unused primitive (type: Polygon)` warnings
+-25 dB, 140-180 MCells/s on four cores); 2.5-3 min per net at 870-970 MCells/s on a 4-core cloud container, docs/progress.md 2026-12-30). openEMS's `Unused primitive (type: Polygon)` warnings
 are a via's pad lying wholly inside a pad or pour of the same copper at the same priority:
 harmless. Near-end coupling should come out the same driven from either net (S_ij = S_ji); a
 port that crosses a finger or ends on floating copper shows as a large S21 loss instead.
