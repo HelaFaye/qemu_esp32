@@ -372,7 +372,8 @@ def run_timing(stats_text, wall_s, max_steps=None):
 
 
 def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=120000,
-          end_criteria=10 ** (-25 / 10), excite=None):
+          end_criteria=10 ** (-25 / 10), excite=None, excitation="bandpass",
+          dielectric_loss="conductivity"):
     """Run openEMS: one run per net, its first port excited, every port loaded with 50 ohm.
     nets: {name: [near_pad, far_pad]}. Returns {"settings", "ports", "runs": {net:
     {"f": [...], "s": {port: [(re, im), ...]}}}}"""
@@ -405,15 +406,19 @@ def solve(geo, nets, ground, workdir, fmax=5e9, res=0.1, air=3.0, max_steps=1200
         path = os.path.join(workdir, net)
         os.makedirs(path, exist_ok=True)
         fdtd = openEMS(NrTS=max_steps, EndCriteria=end_criteria)
-        fdtd.SetGaussExcite(fmax / 2, fmax / 2)
+        if excitation == "baseband":
+            fdtd.SetGaussExcite(0.0, fmax)
+        else:
+            fdtd.SetGaussExcite(fmax / 2, fmax / 2)
         fdtd.SetBoundaryCond(["PML_8"] * 6)
         csx = ContinuousStructure()
         fdtd.SetCSX(csx)
         grid = csx.GetGrid()
         grid.SetDeltaUnit(1e-3)
         fr4 = csx.AddMaterial("substrate", epsilon=st["epsilon_r"],
-                              kappa=st["loss_tangent"] * 2 * math.pi * (fmax / 2)
-                              * 8.854187817e-12 * st["epsilon_r"])
+                              kappa=(st["loss_tangent"] * 2 * math.pi * (fmax / 2)
+                                     * 8.854187817e-12 * st["epsilon_r"])
+                              if dielectric_loss == "conductivity" else 0.0)
         fr4.AddBox([x0, y0, 0.0], [x1, y1, st["h"]], priority=0)
         cu = csx.AddMetal("copper")
         for c in copper:
